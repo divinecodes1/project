@@ -255,6 +255,8 @@ Anyone on your Wi-Fi can drive the car. To require a PIN for every control actio
 
 ## Development
 
+Before changing code, read [AGENTS.md](AGENTS.md): it covers the safety rules, architecture, how to run the tests and the conventions, for people and AI agents alike. The roadmap is in [docs/PLAN.md](docs/PLAN.md).
+
 ```bash
 python3 -m unittest discover tests     # 130 hardware-free tests (Azure and VLA model calls are mocked)
 ./run.sh --simulate --port 8090        # UI work without the car
