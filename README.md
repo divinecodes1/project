@@ -41,7 +41,9 @@ On your phone (same Wi-Fi as the Pi), open:
 Use **Add to Home Screen** to install it as a full-screen app. At startup the Pi logs both addresses.
 
 **Start at boot:** run `./install_service.sh`, then follow the logs with `journalctl -u picar-os -f`.
-Stop it with `sudo systemctl stop picar-os` before running SunFounder's own examples, since only one program can use the camera and motors at a time.
+Stop it with `./services.sh stop` (or `sudo systemctl stop picar-os`) before running SunFounder's own examples, since only one program can use the camera and motors at a time.
+
+**Start and stop the services:** `./services.sh start|stop|restart|status|logs [all|os|ros]`. The target `all` (the default) covers PiCar OS plus the ROS 2 bridge if `picar-ros-bridge` is installed; stop takes the bridge down first. Stopping doesn't change whether PiCar OS starts at boot.
 
 ## The AI agent
 
