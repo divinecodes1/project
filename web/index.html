@@ -364,16 +364,32 @@
         </div>
         <div class="card">
           <h3>Floor sensors</h3>
-          <p class="hint">Line following: sensors over the light floor → <b>Floor</b>, over black tape → <b>Line</b>.
-            Edge guard: set the car on the darkest surface it should drive on (black road, dark rug) → <b>Dark</b>,
-            then hold it in the air → <b>Air</b>. Then <b>Save</b>.</p>
-          <div class="btn-row">
-            <button class="btn" data-sample="floor">Floor</button>
-            <button class="btn" data-sample="line">Line</button>
-            <button class="btn" data-sample="dark">Dark</button>
-            <button class="btn" data-sample="air">Air</button>
-            <button class="btn primary" id="gs-save">Save</button>
+          <div class="gs-live" id="gs-live">
+            <div><small>Left</small><b>—</b><span>—</span></div>
+            <div><small>Middle</small><b>—</b><span>—</span></div>
+            <div><small>Right</small><b>—</b><span>—</span></div>
           </div>
+          <ol class="gs-steps hint">
+            <li><b>Edge guard</b>: car flat on the floor it drives on → <b>Floor</b>. On the darkest surface it should
+              drive on too (dark boards, rug, black road) → <b>Dark</b>. Then hold it 10–15 cm in the air, level → <b>Air</b>.</li>
+            <li><b>Line following</b> (optional): <b>Floor</b> as above, then black tape under the sensors → <b>Line</b>.
+              Narrow tape? Put it under each sensor in turn and tap <b>Line</b> each time.</li>
+            <li><b>Save</b>, then check the live readings above: floor and rug must say <i>ground</i>, lifted must say <i>EDGE</i>.</li>
+          </ol>
+          <p class="hint">Hold the car still while sampling (½ s). Taking a sample again adds to it (darkest ground, brightest air);
+            <b>Clear</b> starts over.</p>
+          <div class="btn-row">
+            <button class="btn" data-sample="floor">Floor <small class="gs-n" data-n="floor"></small></button>
+            <button class="btn" data-sample="dark">Dark <small class="gs-n" data-n="dark"></small></button>
+            <button class="btn" data-sample="air">Air <small class="gs-n" data-n="air"></small></button>
+            <button class="btn" data-sample="line">Line <small class="gs-n" data-n="line"></small></button>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="gs-save">Save</button>
+            <button class="btn ghost" id="gs-undo" disabled>Undo save</button>
+            <button class="btn ghost" id="gs-clear">Clear samples</button>
+          </div>
+          <div class="gs-notes" id="gs-notes"></div>
           <table class="kv" id="gs-table"></table>
         </div>
       </div>

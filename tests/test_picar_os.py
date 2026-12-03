@@ -556,6 +556,9 @@ class ApiTests(TmpStoreMixin, unittest.TestCase):
         self.brain = Brain(self.hw, Camera(simulate=True), self.store, FakePerception(), self.gps, self.mission)
         self.brain.tick(time.monotonic())
         self.client = create_app(self.brain, places=self.places).test_client()
+        patcher = mock.patch("picar_os.server.GRAY_READ_GAP", 0)      # no 0.5 s wait per floor sample
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_index_and_state(self):
         self.assertEqual(self.client.get("/").status_code, 200)
@@ -611,14 +614,12 @@ class ApiTests(TmpStoreMixin, unittest.TestCase):
         self.assertEqual(r["saved"], ["line", "cliff"])
 
     def test_dark_ground_sample_lowers_edge_threshold(self):
-        saved = {}
-        self.hw.set_cliff_reference = lambda ref: saved.setdefault("cliff", ref)
         for what, v in (("dark", 300), ("air", 60)):
             self.hw.gray = [v] * 3
             self.client.post("/api/calibration/grayscale", json={"action": "sample_" + what})
         r = self.client.post("/api/calibration/grayscale", json={"action": "save"})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(saved["cliff"], [180, 180, 180])          # halfway: black road stays "ground"
+        self.assertEqual(self.hw.cliff_reference, [180, 180, 180])  # halfway: black road stays "ground"
         self.client.post("/api/calibration/grayscale", json={"action": "clear"})
         for what, v in (("dark", 90), ("air", 60)):
             self.hw.gray = [v] * 3

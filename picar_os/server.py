@@ -14,7 +14,6 @@ import math
 import os
 import signal
 import socket
-import statistics
 import subprocess
 import threading
 import time
@@ -31,6 +30,7 @@ from .azure import VOICES, AzureError, AzureServices, route_waypoints
 from .battery import BatteryMonitor
 from .brain import Brain
 from .camera import FRONT_SENSOR, REAR_SENSOR, Camera, select_ai_model
+from .floorcal import KINDS as FLOOR_KINDS, CalibrationError, FloorCalibration
 from .gps import GpsService, Mission, Places
 from .hardware import Hardware
 from .perception import Perception
@@ -48,6 +48,8 @@ WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 DEFAULT_PORTS = {"http": 80, "https": 443}
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 TLS_DIR = DATA_DIR / "tls"
+GRAY_READS = 12           # floor sensor reads per calibration sample...
+GRAY_READ_GAP = 0.04      # ...spread over ~0.5 s, so a car still being moved is caught
 
 
 def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None,
@@ -58,7 +60,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
     hw, cam, store = brain.hw, brain.cam, brain.store
     gps, mission, perception, speech = brain.gps, brain.mission, brain.perception, brain.speech
-    gray_samples: dict[str, list[float]] = {}
+    floor_cal, floor_lock = FloorCalibration(), threading.Lock()
 
     def body() -> dict:
         data = request.get_json(silent=True)
@@ -641,7 +643,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     # ------------------------------------------------------------- calibration
     @app.get("/api/calibration")
     def api_calibration():
-        return jsonify(**hw.calibration(), samples=gray_samples, mode=brain.mode.name)
+        return jsonify(**hw.calibration(), samples=floor_cal.to_dict(), mode=brain.mode.name,
+                       can_undo=floor_cal.previous is not None)
 
     @app.post("/api/calibration/start")
     def cal_start():
@@ -676,49 +679,81 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.post("/api/calibration/grayscale")
     def cal_grayscale():
-        """action: sample_floor | sample_line | sample_dark | sample_air | save | clear
+        """action: sample_floor | sample_line | sample_dark | sample_air | save | undo | clear (kind optional)
 
         dark = the darkest surface the car should drive on (black road, dark
-        carpet); it only moves the edge threshold, never the line reference."""
-        action = body().get("action")
-        if action and action.startswith("sample_"):
-            what = action.removeprefix("sample_")
-            if what not in ("floor", "line", "dark", "air"):
-                return jsonify(error="unknown sample"), 400
-            reads = [hw.grayscale() for _ in range(10)]
-            gray_samples[what] = [round(statistics.median(r[i] for r in reads)) for i in range(3)]
-            return jsonify(samples=gray_samples)
-        if action == "clear":
-            gray_samples.clear()
-            return jsonify(samples=gray_samples)
-        if action == "save":
-            saved = []
-            floor, line, dark, air = (gray_samples.get(k) for k in ("floor", "line", "dark", "air"))
-            if floor and line:
-                if any(f - l < 100 for f, l in zip(floor, line)):
-                    return jsonify(error="Line and floor readings are too similar. "
-                                         "Use darker tape or a lighter floor."), 400
-                hw.set_line_reference([(f + l) / 2 for f, l in zip(floor, line)])
-                saved.append("line")
-            if air:
-                # threshold halfway between "in the air" and the darkest ground
-                # reading, so black tape is not mistaken for a cliff
-                grounds = [s for s in (floor, line, dark) if s]
-                if grounds:
-                    darkest = [min(vals) for vals in zip(*grounds)]
-                    if any(g - a < 60 for a, g in zip(air, darkest)):
-                        return jsonify(error="The darkest ground reads almost like thin air "
-                                             f"(ground {darkest}, air {air}), so an edge can't be told "
-                                             "apart from it. Turn the edge guard off on this surface."), 400
-                    ref = [(a + g) / 2 for a, g in zip(air, darkest)]
-                else:
-                    ref = [a + 50 for a in air]
-                hw.set_cliff_reference(ref)
-                saved.append("cliff")
-            if not saved:
-                return jsonify(error="Take the floor + line samples (and/or the air sample) first"), 400
-            brain.event(f"Saved grayscale reference: {', '.join(saved)}")
-            return jsonify(**hw.calibration(), saved=saved)
+        carpet); it only moves the edge threshold, never the line reference.
+        See floorcal.py for how samples combine and what is checked."""
+        b = body()
+        action = str(b.get("action") or "")
+        try:
+            if action.startswith("sample_"):
+                kind = action.removeprefix("sample_")
+                if kind not in FLOOR_KINDS:
+                    return jsonify(error="unknown sample"), 400
+                # stop the car and keep the servos still while sampling
+                if brain.mode.name != "calibrate":
+                    try:
+                        brain.set_mode("calibrate")
+                    except RuntimeError as exc:
+                        return jsonify(error=str(exc)), 409
+                reads = []
+                for i in range(GRAY_READS):
+                    try:
+                        reads.append([int(v) for v in hw.grayscale()])
+                    except Exception as exc:  # noqa: BLE001 - I2C errors surface as OSError etc.
+                        log.warning("grayscale read failed: %s", exc)
+                        return jsonify(error="The floor sensors are not responding - check the grayscale "
+                                             "module cable on the Robot HAT (A0-A2)."), 503
+                    if i + 1 < GRAY_READS:
+                        time.sleep(GRAY_READ_GAP)
+                with floor_lock:
+                    warnings = floor_cal.add(kind, reads)
+                    samples = floor_cal.to_dict()
+                return jsonify(samples=samples, warnings=warnings, kind=kind)
+            if action == "clear":
+                with floor_lock:
+                    floor_cal.clear(b.get("kind") or None)
+                    return jsonify(samples=floor_cal.to_dict())
+            if action == "save":
+                with floor_lock:
+                    plan = floor_cal.plan(hw.line_reference, hw.cliff_reference)
+                    before = {"line": hw.line_reference, "cliff": hw.cliff_reference}
+                    try:
+                        if plan["line"]:
+                            hw.set_line_reference(plan["line"])
+                        if plan["cliff"]:
+                            hw.set_cliff_reference(plan["cliff"])
+                    except Exception as exc:  # noqa: BLE001 - config file write / picarx errors
+                        log.exception("saving grayscale reference failed")
+                        hw.set_line_reference(before["line"])
+                        hw.set_cliff_reference(before["cliff"])
+                        return jsonify(error=f"Saving failed ({exc}); the old thresholds are kept."), 500
+                    for key, ref, now in (("line", plan["line"], hw.line_reference),
+                                          ("cliff", plan["cliff"], hw.cliff_reference)):
+                        if ref and [round(v) for v in now] != [round(v) for v in ref]:
+                            return jsonify(error=f"The {key} threshold did not stick (now {now}) - "
+                                                 "check /opt/picar-x/picar-x.conf is writable."), 500
+                    floor_cal.previous = before
+                saved = [k for k in ("line", "cliff") if plan[k]]
+                brain.event("Saved floor sensor thresholds: " + ", ".join(
+                    f"{'line' if k == 'line' else 'edge'} {'/'.join(str(v) for v in plan[k])}" for k in saved))
+                for w in plan["warnings"]:
+                    brain.event(w, "warn")
+                return jsonify(**hw.calibration(), saved=saved, skipped=plan["skipped"],
+                               warnings=plan["warnings"], can_undo=True)
+            if action == "undo":
+                with floor_lock:
+                    prev = floor_cal.previous
+                    if not prev:
+                        return jsonify(error="Nothing to undo"), 400
+                    hw.set_line_reference(prev["line"])
+                    hw.set_cliff_reference(prev["cliff"])
+                    floor_cal.previous = None
+                brain.event("Floor sensor thresholds restored")
+                return jsonify(**hw.calibration(), can_undo=False)
+        except CalibrationError as exc:
+            return jsonify(error=str(exc)), 400
         return jsonify(error="unknown action"), 400
 
     return app

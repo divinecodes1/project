@@ -607,3 +607,20 @@ ol.plist li.current::before { background: var(--accent); color: var(--accent-ink
 }
 .rec-bar button.ok { color: var(--ok); border-color: currentColor; }
 .rec-bar button.bad { color: var(--danger); border-color: currentColor; }
+
+/* floor sensor calibration */
+.gs-live { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 6px 0 4px; }
+.gs-live > div { border: 1px solid var(--line); border-radius: 12px; padding: 8px; text-align: center; }
+.gs-live small { display: block; color: var(--muted); font-size: 12px; }
+.gs-live b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.gs-live span { font-size: 12px; color: var(--ok); text-transform: uppercase; letter-spacing: .04em; }
+.gs-live .line span { color: var(--accent); }
+.gs-live .edge { border-color: var(--danger); background: rgba(244, 63, 94, .08); }
+.gs-live .edge span { color: var(--danger); font-weight: 700; }
+.gs-steps { padding-left: 18px; }
+.gs-steps li { margin: 4px 0; }
+.btn small.gs-n { color: var(--muted); margin-left: 2px; }
+.btn:disabled { opacity: .45; pointer-events: none; }
+.gs-notes p { margin: 8px 0; padding: 8px 10px; border-radius: 10px; font-size: 13px; }
+.gs-notes p.warn { background: rgba(251, 191, 36, .1); border: 1px solid rgba(251, 191, 36, .4); color: #fde68a; }
+.gs-notes p.err { background: rgba(244, 63, 94, .1); border: 1px solid rgba(244, 63, 94, .45); color: #fda4af; }

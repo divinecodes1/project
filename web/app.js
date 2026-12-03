@@ -264,6 +264,7 @@ function renderState(st) {
   Agent.status(ag, st.voice, st.speaking);
   MapView.update(st);
   Power.update(st);
+  Garage.liveFloor(st);
 }
 function setSI(sel, cls, title) { const el = $(sel); el.className = "si" + (sel === "#si-batt" ? " batt" : "") + (cls ? " " + cls : ""); if (title) el.title = title; }
 
@@ -935,9 +936,36 @@ const Garage = (() => {
     });
     $("#m1").textContent = `(${c.motors[0]})`; $("#m2").textContent = `(${c.motors[1]})`;
     const s = c.samples || {}, fmt = (a) => (a ? a.map((v) => Math.round(v)).join(" · ") : "—");
-    $("#gs-table").innerHTML = [["Floor sample", fmt(s.floor)], ["Line sample", fmt(s.line)], ["Dark ground sample", fmt(s.dark)], ["Air sample", fmt(s.air)],
-      ["Line reference (saved)", fmt(c.line_reference)], ["Edge reference (saved)", fmt(c.cliff_reference)]]
+    const age = (t) => { const m = Math.round((Date.now() / 1000 - t) / 60); return m < 1 ? "just now" : m < 90 ? m + " min ago" : Math.round(m / 60) + " h ago"; };
+    const row = (k, label) => [label + (s[k] ? ` <small>×${s[k].n}, ${age(s[k].t)}</small>` : ""), fmt(s[k]?.values)];
+    $("#gs-table").innerHTML = [row("floor", "Floor sample"), row("dark", "Dark ground sample"), row("air", "Air sample"), row("line", "Line sample"),
+      ["Edge threshold (saved)", fmt(c.cliff_reference)], ["Line threshold (saved)", fmt(c.line_reference)]]
       .map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+    $$(".gs-n").forEach((el) => (el.textContent = s[el.dataset.n] ? "×" + s[el.dataset.n].n : ""));
+    $("#gs-undo").disabled = !c.can_undo;
+    if (state.st) liveFloor(state.st);
+  }
+  // live floor sensor readings, judged against the saved thresholds
+  function liveFloor(st) {
+    const c = state.cal, g = st.grayscale;
+    if (!c || !g || state.view !== "garage" || pane() !== "cal") return;
+    const lineCal = c.line_reference.some((v) => v !== 1000);      // 1000 = picarx default, never calibrated
+    $$("#gs-live > div").forEach((el, i) => {
+      const v = g[i], edge = v <= c.cliff_reference[i], line = lineCal && !edge && v <= c.line_reference[i];
+      $("b", el).textContent = Math.round(v);
+      $("span", el).textContent = edge ? "EDGE" : line ? "line" : "ground";
+      el.className = edge ? "edge" : line ? "line" : "";
+    });
+  }
+  function notes(list, err = false) {
+    $("#gs-notes").innerHTML = (list || []).map((t) => `<p class="${err ? "err" : "warn"}">${t.replace(/</g, "&lt;")}</p>`).join("");
+  }
+  async function gray(action, extra = {}) {
+    const btns = $$("#g-cal [data-sample], #gs-save, #gs-undo, #gs-clear");
+    btns.forEach((b) => (b.disabled = true));
+    try { return await post("/api/calibration/grayscale", { action, ...extra }); }
+    catch (e) { notes([e.message], true); throw e; }
+    finally { btns.forEach((b) => (b.disabled = false)); $("#gs-undo").disabled = !state.cal?.can_undo; }
   }
   $("#cal-start").onclick = guard(async () => { await post("/api/calibration/start"); await loadCalibration(); toast("Servos held at 0° - trim them now"); });
   $$(".cal-row").forEach((row) => {
@@ -959,13 +987,19 @@ const Garage = (() => {
     renderCalibration(); toast(`${motor === 1 ? "Left" : "Right"} motor reversed - tap Test`);
   })));
   $$("[data-sample]").forEach((b) => (b.onclick = guard(async () => {
-    const r = await post("/api/calibration/grayscale", { action: "sample_" + b.dataset.sample });
-    state.cal.samples = r.samples; renderCalibration();
+    toast("Sampling - hold the car still");
+    const r = await gray("sample_" + b.dataset.sample);
+    state.cal.samples = r.samples; renderCalibration(); notes(r.warnings);
+    toast(r.warnings.length ? "Sample taken - check the note below" : `${b.dataset.sample[0].toUpperCase() + b.dataset.sample.slice(1)} sample taken`, r.warnings.length > 0);
   })));
   $("#gs-save").onclick = guard(async () => {
-    const r = await post("/api/calibration/grayscale", { action: "save" });
-    toast("Saved: " + r.saved.join(", ")); await loadCalibration();
+    const r = await gray("save");
+    notes([...r.warnings, ...r.skipped.map((t) => "Not saved - " + t)]);
+    toast("Saved " + r.saved.map((k) => (k === "cliff" ? "edge" : k) + " threshold").join(" + ") + " - check the live readings", r.warnings.length > 0);
+    await loadCalibration();
   });
+  $("#gs-undo").onclick = guard(async () => { await gray("undo"); notes([]); toast("Previous thresholds restored"); await loadCalibration(); });
+  $("#gs-clear").onclick = guard(async () => { const r = await gray("clear"); state.cal.samples = r.samples; notes([]); renderCalibration(); });
 
   // ---- settings ----
   const GROUPS = [
@@ -1109,7 +1143,7 @@ const Garage = (() => {
     showView("garage");
     $(`#garage-tabs [data-g="${name}"]`).click();
   }
-  return { refresh, addEvent, open };
+  return { refresh, addEvent, open, liveFloor };
 })();
 
 /* ================================================================ agent team */

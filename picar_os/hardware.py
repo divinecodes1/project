@@ -57,6 +57,7 @@ class Hardware:
         self._sim_dist = 120.0
         self.sim_batt = 7.75          # simulated pack voltage
         self.sim_charger = False      # simulated USB-C charger plugged in
+        self._sim_refs = {"line": [1000.0] * 3, "cliff": [500.0] * 3}   # picarx defaults
         self._sim_batt_t = time.monotonic()
         # the ultrasonic sensor is read in its own thread: a missing echo costs
         # ~40 ms, which must never stall the 20 Hz control loop
@@ -214,11 +215,11 @@ class Hardware:
     # ------------------------------------------------------------- calibration
     @property
     def line_reference(self) -> list[float]:
-        return list(self.px.line_reference) if self.px else [1000.0] * 3
+        return list(self.px.line_reference) if self.px else list(self._sim_refs["line"])
 
     @property
     def cliff_reference(self) -> list[float]:
-        return list(self.px.cliff_reference) if self.px else [500.0] * 3
+        return list(self.px.cliff_reference) if self.px else list(self._sim_refs["cliff"])
 
     def calibration(self) -> dict:
         if not self.px:
@@ -266,11 +267,15 @@ class Hardware:
         with self.lock:
             if self.px:
                 self.px.set_line_reference([round(v) for v in ref])
+            else:
+                self._sim_refs["line"] = [float(round(v)) for v in ref]
 
     def set_cliff_reference(self, ref: list[float]) -> None:
         with self.lock:
             if self.px:
                 self.px.set_cliff_reference([round(v) for v in ref])
+            else:
+                self._sim_refs["cliff"] = [float(round(v)) for v in ref]
 
     # ------------------------------------------------------------------- misc
     def enable_speaker(self) -> None:
