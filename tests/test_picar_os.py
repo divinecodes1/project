@@ -763,6 +763,18 @@ class BatteryTests(TmpStoreMixin, unittest.TestCase):
         self.assertGreater(est["to_empty_min"], 30)
         self.assertEqual(est["basis"], "estimated")
 
+    def test_rising_estimate_on_battery_is_not_shown_as_a_rate(self):
+        """After a CPU/motor burst the voltage recovers: that is not '+33 %/h' while on battery."""
+        self.feed([7.70] * 10)
+        with mock.patch.object(self.mon, "rate_pct_per_h", return_value=33.3):
+            est = self.mon.estimates()
+        self.assertIsNone(est["rate_pct_h"])
+        self.assertEqual(est["basis"], "estimated")
+        with mock.patch.object(self.mon, "rate_pct_per_h", return_value=-12.0):
+            est = self.mon.estimates()
+        self.assertEqual(est["rate_pct_h"], -12.0)
+        self.assertEqual(est["basis"], "measured")
+
     def test_low_and_critical_warnings(self):
         self.store.update({"low_battery_pct": 20, "critical_battery_pct": 8})
         self.feed([7.42] * 40)          # ~13 %

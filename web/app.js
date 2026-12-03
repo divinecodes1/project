@@ -1187,11 +1187,11 @@ const Cloud = (() => {
     $("#svc-row").innerHTML = chip("Speech", c.speech) + chip("Vision", c.vision) + chip("Maps", c.maps);
     $("#brain-row").innerHTML = `<span class="svc ${c.brain?.configured ? "ok" : ""}"><i></i>Azure brain: ${c.brain?.configured ? "configured" : "not set up"}</span>`
       + `<span class="svc ${c.brain?.backend && c.brain.backend !== "offline" ? "ok" : ""}"><i></i>Answering now: ${c.brain?.backend || "offline"}</span>`;
+    const st = c.settings;
     $("#ai-brain").value = st.ai_brain;
     $("#aoai-endpoint").value = st.azure_openai_endpoint || "";
     $("#aoai-deployment").value = st.azure_openai_deployment || "";
     $("#aoai-effort").value = st.azure_brain_effort;
-    const st = c.settings;
     $("#az-region").value = st.azure_region || "";
     $("#az-endpoint").value = st.azure_vision_endpoint || "";
     $("#k-ai").textContent = c.keys.azure_ai_key ? "✓ saved" : "";

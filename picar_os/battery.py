@@ -408,8 +408,10 @@ class BatteryMonitor:
         else:
             watts = 4.5 + 0.06 * abs(float(self.speed_fn() or 0))     # Pi 5 + HAT idle, plus motors
             minutes, basis = usable / 100 * PACK_WH * 0.9 / watts * 60, "estimated"
-        return {"to_empty_min": round(minutes), "rate_pct_h": None if rate is None else round(rate, 1),
-                "basis": basis}
+        # on battery the charge can't rise: a rising estimate is the voltage recovering after a
+        # load (CPU burst, motors), so don't show it as a "+%/h" rate
+        shown = None if rate is None or rate >= 0 else round(rate, 1)
+        return {"to_empty_min": round(minutes), "rate_pct_h": shown, "basis": basis}
 
     @property
     def on_charger(self) -> bool:
