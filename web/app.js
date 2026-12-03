@@ -187,7 +187,7 @@ $("#drive-talk").onclick = () => Voice.toggle($("#drive-talk"));
    camera only runs on the Pi while this view is watching it. */
 const Rear = (() => {
   const HOLD_MS = 1500;                  // stay on the rear view briefly after reversing stops
-  let manual = false, lastReverse = 0, showing = null;
+  let manual = false, lastReverse = 0, showing = null, snapshotTimer = null;
   const available = () => !!state.info?.features?.rear_camera;
   // only your own reversing (joystick/keys) or an AI manoeuvre; autopilot backs up
   // in short bursts, and flipping the video every time would be distracting
@@ -201,8 +201,17 @@ const Rear = (() => {
     const live = state.view === "drive" && !document.hidden;
     const src = live ? (rear ? "rear" : "front") : "";
     if (src !== showing) {
+      if (snapshotTimer) clearInterval(snapshotTimer);
+      snapshotTimer = null;
       showing = src;
-      $("#video").src = src ? `/stream.mjpg?cam=${src}&t=${now}` : "";
+      $("#video").src = src ? `/snapshot.jpg?cam=${src}&t=${now}` : "";
+      if (src) {
+        snapshotTimer = setInterval(() => {
+          if (state.view === "drive" && !document.hidden) {
+            $("#video").src = `/snapshot.jpg?cam=${src}&t=${Date.now()}`;
+          }
+        }, 250);
+      }
     }
     const stage = $("#stage");
     stage.classList.toggle("rear", rear);
@@ -1214,7 +1223,6 @@ const Cloud = (() => {
     try { render(await api("/api/cloud")); } catch (e) { toast(e.message, true); }
   }
   function render(c) {
-    const st = c.settings;              // declared before first use (was a TDZ ReferenceError)
     $("#svc-row").innerHTML = chip("Speech", c.speech) + chip("Vision", c.vision) + chip("Maps", c.maps);
     $("#brain-row").innerHTML = `<span class="svc ${c.brain?.configured ? "ok" : ""}"><i></i>Azure brain: ${c.brain?.configured ? "configured" : "not set up"}</span>`
       + `<span class="svc ${c.brain?.backend && c.brain.backend !== "offline" ? "ok" : ""}"><i></i>Answering now: ${c.brain?.backend || "offline"}</span>`;
