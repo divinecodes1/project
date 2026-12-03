@@ -1,0 +1,76 @@
+# PiCar-X VLA research and validation plan
+
+**Research date:** 3 December 2026  
+**Scope:** Forward-only indoor navigation on PiCar-X with front Sony IMX500, rear RGB, front ultrasonic and three grayscale channels. Companion to the [model architecture](PICAR_X_VLA_ARCHITECTURE.md).
+
+## Findings that change the implementation order
+
+1. **Start with a known goal and the existing line-following skill.** For Station B, establish how well local line following, confirmed station detections and a deterministic arrival condition work together. Then evaluate whether the language planner improves instruction handling and whether a learned policy improves driving decisions. These are separate hypotheses.
+2. **Train maneuvers before steering.** With a marked route and no validated metric pose in the VLA observation, begin by learning when to continue, stop or request help. Keep line steering local. Add a learned approach or waypoint head after collecting target-relative supervision and showing limitations in the fixed controller.
+3. **Make camera provenance part of the model input.** Include original frame time, sequence, age, validity and coordinate transform. The IMX500 result and the front RGB frame are related observations. Their agreement alone supplies no independent confirmation.
+4. **Treat rear vision and quantitative timing as experiments.** Rear RGB has no demonstrated benefit for this forward-only mission. Evaluate it with a named task, paired trials and an explicit compute budget. The proposed 10 Hz policy rate and 200 ms expiry are starting hypotheses.
+
+## What transfers from published work
+
+| Primary research | What the authors demonstrate | Implication for PiCar-X |
+|---|---|---|
+| [SayCan](https://arxiv.org/abs/2204.01691) | A language model proposes skills whose feasibility is grounded in the robot's available behaviors and environment. | Expose a small skill vocabulary and check feasibility locally. Deterministic preconditions are sufficient to test this idea for a marked route. |
+| [LM-Nav](https://arxiv.org/abs/2207.04429) | Separate pretrained language, image-language and navigation models enable language-guided navigation on a mobile robot. | Separate language grounding from motion. For a known station, try a class ID and live track before adding open-vocabulary grounding or map search. |
+| [ViNT](https://arxiv.org/abs/2306.14846) and [NoMaD](https://arxiv.org/abs/2310.07896) | Goal-conditioned mobile navigation transfers across datasets and embodiments. NoMaD adds goal masking and a diffusion policy for navigation and exploration. | These are the closest research comparisons when the task grows beyond tape following. Evaluate goal conditioning and short-horizon navigation before testing diffusion or exploration. Transfer to this camera geometry and steering system needs experiments. |
+| [OpenVLA](https://arxiv.org/abs/2406.09246) and [OpenVLA-OFT](https://arxiv.org/abs/2502.19645) | Large-scale VLA pretraining transfers across manipulation tasks. OFT improves action throughput through parallel decoding, continuous outputs and chunking. | Use these as references for data organization and action representation. Their benchmark results provide no PiCar timing or collision evidence. Add a short action horizon only if a measured control problem justifies it. |
+| [SmolVLA](https://arxiv.org/abs/2506.01844) and [ACT](https://arxiv.org/abs/2304.13705) | Compact or chunked policies can improve responsiveness or sequence consistency in the tested manipulation setups. | Asynchronous inference is worth adopting now. Benchmark any full VLA checkpoint separately and measure observation age at the first executed action. |
+| [Real-Time Execution of Action Chunking Flow Policies](https://arxiv.org/abs/2506.07339) | Conditioning a new action chunk on committed actions improves continuity under inference delay in the evaluated systems. | If the single-step policy later exhibits stop-and-go motion, compare short overlapping chunks. An expired or safety-overridden chunk must lose authority immediately. |
+
+The most transferable result is the separation of task context from control. The system can initially be tested with Station A and Station B goals, including held-out phrasing and visually competing markers. With Station B as the only target, a policy can succeed while ignoring the instruction. A two-goal test using identical scene observations is needed to show that changing the instruction changes the chosen action. This is a proposed PiCar experiment derived from the navigation studies. [SayCan](https://arxiv.org/abs/2204.01691) · [LM-Nav](https://arxiv.org/abs/2207.04429)
+
+## Hardware and repository implications
+
+### Front IMX500 and coordinate alignment
+
+Raspberry Pi documents how the AI Camera attaches inference tensors to image metadata and converts inference coordinates into ISP output coordinates. Sony documents the conversion and packaging workflow. On PiCar-X, track the request or frame associated with the metadata and apply the image resize or letterbox transform after conversion. Store sensor crop, image orientation, and gimbal pose when they affect geometry. Validate overlay alignment with a stationary marker at the center and corners, then repeat at the pan and tilt settings used in the mission. [Raspberry Pi AI Camera](https://www.raspberrypi.com/documentation/accessories/ai-camera.html) · [Sony IMX500 converter](https://developer.aitrios.sony-semicon.com/docs/raspberry-pi-ai-camera/imx500-converter)
+
+Evaluate the exported detector at its deployed confidence thresholds by class and distance band. Tiny station markers matter even when aggregate mAP looks good. Measure the age of confirmed tracks as well as mean FPS, since delayed confirmation can push arrival evidence past the point where it is useful. Treat a fresh detector result with zero boxes differently from absent or stale metadata. [RouteGuard detector and tracker](ROUTEGUARD.md)
+
+### Rear RGB and temporal alignment
+
+The rear camera supports on-demand streaming and the teleop recorder explicitly wakes it. The camera implementation records a host monotonic frame timestamp. Treat that as a host observation time unless the capture source and clock domain are validated. A future paired camera and metadata record should publish the image, timestamps and sequence as one snapshot. Validate skew independently for the front RGB, front detection and rear RGB paths. A valid rear image only establishes that an image is recent, with no measured rear clearance. [Camera implementation](../picar_os/camera.py) · [Teleop recorder](../picar_os/teleop_recorder.py)
+
+Test the rear branch with three matched runs: rear off, rear on with its features masked, and rear on with features enabled. The first comparison exposes capture overhead and the second isolates information gain. For the Station B protocol, score destination selection, missed stops and false stops. Keep rear vision optional if the forward task shows no reproducible benefit.
+
+### Ultrasonic and grayscale
+
+Keep current sonar health, range availability and physical distance as separate concepts. A healthy sensor can have no usable return. A fault or stale sample carries different information. Learn from these distinctions while retaining the existing collision and sonar-health checks. Test soft or oblique targets using controlled props and use measured performance of the installed sensor instead of nominal range figures. The grayscale channels observe calibrated floor reflectance and contribute line and edge cues. Require test cases with different floor materials and illumination. [SunFounder ultrasonic module](https://docs.sunfounder.com/projects/picar-x-v20/en/latest/hardware/cpn_ultrasonic.html) · [Grayscale calibration](https://picar-x.readthedocs.io/en/latest/python/python_calibrate.html) · [Control loop](../picar_os/brain.py)
+
+## Action representation and timing
+
+Start with `stop`, `follow_line`, and `request_help`. The control loop resolves `follow_line` through the existing steering controller. A trained approach skill can be added after documenting where the simple controller fails. For it, compare an image-relative target offset against metric waypoints. Image-relative offsets need camera geometry and local control but can be labeled without a full pose pipeline. Metric waypoints need calibrated pose or an external reference during collection. Sonar alone gives one forward range and cannot establish the target's full position.
+
+At 10 Hz, a policy produces a request approximately every 100 ms. At 20 Hz, the control loop nominally has a tick every 50 ms. Neither period bounds total delay. Log capture, dequeue, inference completion, validation, tick consumption and applied stop times. Compute observation age at consumption from the original sample, including reused frames. Bind expiry to that age, keep only the latest observation available to inference, and reject results from obsolete mission epochs. Measure tail latency under simultaneous front capture, rear capture, detector inference, UI streaming and logging. The hardware watchdog remains independent of policy timing. [Real-time chunking study](https://arxiv.org/abs/2506.07339) · [PiCar OS watchdog](../picar_os/failsafe.py)
+
+Relate the timing budget to a stopping test. For a stationary obstacle, an engineering approximation for required clearance is `speed × reaction delay + braking distance + margin`. Use measured physical speed and measured braking distance on the test surface, not commanded PWM as a speed measurement. Include sensing cadence and tick delay in the reaction budget. Run controlled tests across floor surfaces, charge levels and speeds to find the worst observed stopping behavior before setting speed or expiry for the operating envelope. The approximation supplies a planning check for the test setup. It makes no prediction about moving obstacles or failures outside the observed conditions. [Existing stopping-distance logic](../picar_os/modes.py)
+
+## Training and calibration
+
+**Preserve the raw episode as the source of truth.** LeRobot v3 gives a storage format for videos and time-indexed records. The project converter can reuse older images, fill missing initial rear images with zeros, and include rear video only when each exported episode has a rear view. Add per-view source sequence, timestamp, validity and age to exported features. Log human input, policy request, applied command, intervention reason and goal at each step. Preserve clear sensor-fault and stop labels. [LeRobotDataset v3](https://huggingface.co/docs/lerobot/lerobot-dataset-v3) · [Project converter](../training/vla/convert_to_lerobot.py)
+
+**Begin with behavior cloning on grouped sessions.** Train a sensor and track MLP as the smallest learned baseline. Add a compact front CNN, then compare one-frame against four-step temporal input before making the GRU mandatory. Use classification for maneuver intent and masked regression only where labels for continuous controls are well defined. Split by session and route layout before generating overlapping windows. Include blocked paths, near-stops, target loss and operator corrections. Imitation-learning research shows why the states a learned policy visits can differ from the expert's training data. Collect recovery examples first in replay or shadow mode, then from supervised low-speed interventions. [DAgger](https://proceedings.mlr.press/v15/ross11a.html) · [Behavior cloning limitations in driving](https://arxiv.org/abs/1904.08980)
+
+**Measure abstention with coverage.** On development sessions choose a confidence gate using the trade-off between issued decisions and unsafe motion requests. Retain the same gate for all test trials of a model variant. Report accepted-decision rate, unsafe requests among accepted decisions, and the number of episodes that require help. Keep the hardware health gates independent. The risk–coverage idea transfers from selective classification. Its distributional guarantees cannot be assumed for repeated or shifted driving episodes. [Selective classification](https://papers.neurips.cc/paper_files/paper/2017/hash/4a8423d5e91fda00bb7e46540e2b0cf1-Abstract.html)
+
+**Benchmark float first.** Export a candidate to a Pi-supported runtime and profile float inference with the actual camera workload. ONNX Runtime provides an ARM64 CPU package. Its guidance distinguishes static quantization for convolutional networks from dynamic quantization for RNNs. Try partial quantization only if profiling warrants it, then repeat stop recall, calibration and output parity checks. Keep policy quantization and IMX500 detector export as separate validation jobs. [ONNX Runtime Python support](https://onnxruntime.ai/docs/get-started/with-python) · [Quantization guidance](https://onnxruntime.ai/docs/how-to/quantization.html)
+
+## Experiments and acceptance evidence
+
+| Experiment | Comparison | Primary evidence |
+|---|---|---|
+| Goal grounding | Parsed or selected station vs cloud planner on paraphrases, invalid requests and competing markers | Correct station, unsupported-request rejection, local disagreement and planner latency. |
+| Added learning | Existing line follower with deterministic goal confirmation vs sensor-and-track MLP vs front CNN policy | Correct arrivals and unsafe pre-guard requests on matched scenarios. Report interventions and false stops. |
+| Temporal input | Single frame vs four-step history or GRU | Missed stops and inconsistent decisions around occlusions, brief line loss and delayed frames. |
+| Rear input | Front-only vs rear active but masked vs rear fused | Improvement on a declared case plus rear startup time, age, capture overhead and tick jitter. |
+| Robustness | Clean observations vs stale capture, dropped frames, invalid sonar, unknown goal or delayed responses | Time to issue a zero command, time to stationary when measured, and rejection of obsolete commands. |
+| Deployment | Float vs selected quantized policy under the same runtime load | Latency distribution, memory, temperature, input age at execution and any change in stop or arrival errors. |
+
+Run offline replay first, then shadow evaluation, wheels-lifted checks and controlled low-speed trials with soft test props. Randomize scenario order where practical and keep matching route, lighting and obstacle conditions across variants. Report the unit of analysis and denominators. For example, zero failures in 30 independent trials still gives a one-sided 95% binomial upper limit of about 9.5%. Adjacent video frames and repeat runs on one layout are correlated. Count by trial or session and state the variety of scenarios tested. [NIST binomial interval guidance](https://itl.nist.gov/div898/handbook/prc/section2/prc241.htm)
+
+For the first prototype, advance from deterministic Station B to a learned policy only after the experiment identifies a specific decision the baseline gets wrong. Advance beyond front-only only when the rear branch improves a measured outcome. Increase the supported motion envelope only after live timing and stopping tests establish its limits. The published results guide those tests. They do not provide on-car performance measurements for this configuration.
+
