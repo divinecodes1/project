@@ -104,6 +104,7 @@ class Brain:
 
         self._running = False
         self._thread: threading.Thread | None = None
+        self.watchdog = None       # failsafe.LoopWatchdog, set by main(): beaten after every healthy tick
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -230,19 +231,24 @@ class Brain:
         ticks, t0 = 0, time.monotonic()
         while self._running:
             start = time.monotonic()
+            healthy = False
             try:
                 self.tick(start)
                 self._errors = 0
+                healthy = True
             except Exception as exc:  # noqa: BLE001
                 self._errors += 1
                 log.exception("control loop error")
                 try:
                     self.hw.stop()
+                    healthy = True             # the tick failed, but the motors are commanded to stop
                 except Exception:  # noqa: BLE001
                     pass
                 if self._errors in (1, 10, 100):
                     self.event(f"Hardware error: {exc}", "warn")
                 time.sleep(0.2)
+            if healthy and self.watchdog is not None:
+                self.watchdog.beat()
             ticks += 1
             if start - t0 >= 2.0:
                 self.loop_hz = round(ticks / (start - t0), 1)

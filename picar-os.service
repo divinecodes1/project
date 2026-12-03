@@ -4,7 +4,13 @@ After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+# PiCar OS reports READY=1 once up and pings systemd from its 20 Hz control loop.
+# If the loop freezes for 10 s systemd kills the process; ExecStopPost then resets the
+# Robot HAT motor controller (after a crash, kill or normal stop) so the wheels never run on.
+NotifyAccess=main
+WatchdogSec=10
+TimeoutStartSec=120
 User=pi
 WorkingDirectory=/home/pi/Documents/project
 ExecStart=/usr/bin/python3 -m picar_os
@@ -20,6 +26,7 @@ Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
+ExecStopPost=-/usr/bin/python3 /home/pi/Documents/project/tools/motor_stop.py
 
 [Install]
 WantedBy=multi-user.target

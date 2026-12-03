@@ -203,6 +203,15 @@ Applied in this order on every tick, for every mode, including the AI:
 
 Each intervention is shown on screen with a reason (for example "Yielding to a person (87%)"), logged under Autopilot › Decisions, spoken if narration is on, and reported back to the AI agent.
 
+**Motor fail-safe.** The Robot HAT keeps driving the motors at their last speed even if PiCar OS stops. So the motor controller is reset (through its reset pin, not I2C) when:
+
+- the control loop freezes for 1.5 s while the car is moving, or for 8 s at any time. PiCar OS then exits and systemd restarts it. Each event is logged in `data/failsafe.log`.
+- the whole process freezes. systemd's `WatchdogSec=10` kills it.
+- PiCar OS exits for any reason. `ExecStopPost` runs `tools/motor_stop.py`.
+- the Pi boots. `picar-motor-stop.service` stops a car that kept running through a brownout reboot.
+
+Run `./install_service.sh` again after updating to install the fail-safe. To stop the motors by hand, run `python3 tools/motor_stop.py`.
+
 ## Hardware notes from testing
 
 * **Cooling: a Pi 5 needs a fan or heatsink.** On this car the CPU sat at 82–86 °C even when idle, and the firmware reported soft throttling. PiCar OS includes a thermal governor: perception normally runs at 3 Hz, or 8 Hz while an autopilot mode or the AI needs vision. Above 78 °C it is capped at 4 Hz; above 83 °C it drops to 1 Hz and object detection pauses. Fit the official Active Cooler to get full vision.

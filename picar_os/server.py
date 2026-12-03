@@ -29,6 +29,7 @@ from .agent import MODEL, AgentHub, AgentTools, Memory
 from .azure import VOICES, AzureError, AzureServices, route_waypoints
 from .battery import BatteryMonitor
 from .brain import Brain
+from .failsafe import LoopWatchdog
 from .camera import FRONT_SENSOR, REAR_SENSOR, Camera, select_ai_model
 from .floorcal import KINDS as FLOOR_KINDS, CalibrationError, FloorCalibration
 from .gps import GpsService, Mission, Places
@@ -918,9 +919,14 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, on_term)
 
+    # Motor fail-safe: if the control loop stalls, reset the motor controller and restart.
+    loop_dog = LoopWatchdog(lambda: hw.moving, log_path=DATA_DIR / "failsafe.log")
+    brain.watchdog = loop_dog
     for part in (hw, cam, rear, perception, gps, speech, power, brain, hub, listener):
         if part is not None:
             part.start()
+    loop_dog.ready(arm=not hw.simulated)
+    loop_dog.start()
     if tls:
         from werkzeug.serving import make_server
         https = make_server(args.host, https_port, app, threaded=True, ssl_context=tls)
@@ -934,6 +940,7 @@ def main(argv: list[str] | None = None) -> None:
         app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
     finally:
         log.info("shutting down")
+        loop_dog.stop()                        # a deliberate shutdown is not a stall
         # If a driver (audio, camera, I2C) blocks during cleanup, don't hang forever:
         # systemd / the user expects the process to end.
         watchdog = threading.Timer(6.0, lambda: os._exit(0))

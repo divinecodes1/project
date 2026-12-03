@@ -49,6 +49,7 @@ class Hardware:
 
         # last values sent, so unchanged commands do not spam the I2C bus
         self._speed: float | None = None
+        self._cmd_speed = 0.0      # set *before* the I2C write: a write that hangs still counts as moving
         self._steer: float | None = None
         self._pan: float | None = None
         self._tilt: float | None = None
@@ -126,6 +127,7 @@ class Hardware:
             # forward()/backward() scale the inner wheel by the steering angle,
             # so a steering change must re-send the speed too.
             if speed != self._speed or steer_changed or refresh:
+                self._cmd_speed = speed
                 if self.px:
                     if speed > 0:
                         self.px.forward(speed)
@@ -142,6 +144,12 @@ class Hardware:
             if self.px:
                 self.px.stop()
             self._speed = 0
+            self._cmd_speed = 0.0
+
+    @property
+    def moving(self) -> bool:
+        """True if the motors may be turning (lock-free: read by the fail-safe watchdog)."""
+        return bool(self._cmd_speed) or bool(self._speed)
 
     def look(self, pan: float, tilt: float) -> None:
         pan = round(clamp(pan, *self.PAN_LIMIT), 1)
