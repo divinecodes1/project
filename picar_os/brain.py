@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import math
 import statistics
 import threading
 import time
@@ -44,6 +45,13 @@ PEDESTRIAN_REARM = 1.0     # s a person must be gone before a new "yielding" eve
 SONAR_FAULT_MANUAL_CAP = 30.0   # % forward speed limit in manual while the sonar is down
 NO_DETECTOR_CAP = 20.0     # % autopilot speed limit while the object detector is down
 ESTOP_ALLOWED_MODES = ("manual", "charge", "calibrate")
+
+
+def _finite(value, default: float = 0.0) -> float:
+    """float(value), or `default` for NaN/inf. Plain clamping is not enough: max(lo, min(hi, nan))
+    returns hi, so a NaN speed would become full throttle."""
+    v = float(value)
+    return v if math.isfinite(v) else default
 
 
 class Brain:
@@ -96,6 +104,7 @@ class Brain:
         self._errors = 0
         self.events: collections.deque[dict] = collections.deque(maxlen=60)
         self._event_id = 0
+        self._event_lock = threading.Lock()   # event() is called from the loop, HTTP and battery threads
         self._narrated: dict[str, float] = {}
         self.telemetry: dict = {}
         self.loop_hz = 0.0
@@ -108,6 +117,8 @@ class Brain:
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return                                 # a second loop thread would fight over the motors
         self._running = True
         self._thread = threading.Thread(target=self._run, name="brain", daemon=True)
         self._thread.start()
@@ -122,15 +133,19 @@ class Brain:
     # ------------------------------------------------------------- reporting
     def event(self, text: str, level: str = "info", say: bool = False, key: str | None = None,
               urgent: bool = False) -> None:
-        self._event_id += 1
-        self.events.append({"id": self._event_id, "t": time.time(), "level": level, "text": text})
+        speak = False
+        with self._event_lock:
+            self._event_id += 1
+            self.events.append({"id": self._event_id, "t": time.time(), "level": level, "text": text})
+            if say and self.speech and (self.store.s.narrate or urgent):
+                k = key or text
+                now = time.monotonic()
+                if now - self._narrated.get(k, 0) > 8.0:     # don't repeat the same line constantly
+                    self._narrated[k] = now
+                    speak = True
         getattr(log, "warning" if level == "warn" else "info")(text)
-        if say and self.speech and (self.store.s.narrate or urgent):
-            k = key or text
-            now = time.monotonic()
-            if now - self._narrated.get(k, 0) > 8.0:     # don't repeat the same line constantly
-                self._narrated[k] = now
-                self.speech.say(text)
+        if speak:
+            self.speech.say(text)
 
     def _intervene(self, layer: str, reason: str, now: float) -> None:
         if not self.intervention or self.intervention["reason"] != reason:
@@ -164,7 +179,10 @@ class Brain:
                 self._charge_auto = False
             if name == "manual" and self.mode.name == "charge":
                 self._charge_auto_done = True        # user left charge mode: don't force it back
-            self.hw.stop()
+            try:
+                self.hw.stop()
+            except Exception:  # noqa: BLE001 - finish the switch: the loop stops the motors on its own errors
+                log.exception("motor stop failed during mode change")
             self.manual_speed = self.manual_steer = 0.0
             self.mode = self.modes[name]
             self.mode.enter(time.monotonic())
@@ -184,8 +202,13 @@ class Brain:
     def set_estop(self, on: bool) -> None:
         with self.lock:
             self.estop = bool(on)
+            # joystick input sent while stopped must not drive the car the moment it is released
+            self.manual_speed = 0.0
             if self.estop:
-                self.hw.stop()
+                try:
+                    self.hw.stop()
+                except Exception:  # noqa: BLE001 - the flag is set: the loop holds speed 0 regardless
+                    log.exception("motor stop failed during emergency stop")
                 self.set_mode("manual")
             self.event("EMERGENCY STOP" if self.estop else "Emergency stop released",
                        "warn" if self.estop else "info")
@@ -193,15 +216,16 @@ class Brain:
     def manual_drive(self, speed: float, steer: float) -> None:
         """speed/steer are -1..1 from the joystick; scaled by settings here."""
         cfg = self.store.s
+        speed, steer = _finite(speed), _finite(steer)
         with self.lock:
-            self.manual_speed = max(-1.0, min(1.0, float(speed))) * cfg.max_speed
-            self.manual_steer = max(-1.0, min(1.0, float(steer))) * 30
+            self.manual_speed = max(-1.0, min(1.0, speed)) * cfg.max_speed
+            self.manual_steer = max(-1.0, min(1.0, steer)) * 30
             self.manual_time = time.monotonic()
 
     def manual_look(self, pan: float, tilt: float) -> None:
         with self.lock:
-            self.manual_pan = max(-90.0, min(90.0, float(pan)))
-            self.manual_tilt = max(-35.0, min(65.0, float(tilt)))
+            self.manual_pan = max(-90.0, min(90.0, _finite(pan, self.manual_pan)))
+            self.manual_tilt = max(-35.0, min(65.0, _finite(tilt, self.manual_tilt)))
 
     def motor_test(self, seconds: float = 2.0) -> None:
         mode = self.modes["calibrate"]
@@ -209,7 +233,7 @@ class Brain:
             if self.estop:
                 raise RuntimeError("Release the emergency stop first")
             self.set_mode("calibrate")
-            seconds = max(0.0, min(float(seconds), MOTOR_TEST_MAX))
+            seconds = max(0.0, min(_finite(seconds), MOTOR_TEST_MAX))
             mode.motor_test_until = time.monotonic() + seconds  # type: ignore[attr-defined]
 
     def agent_maneuver(self, speed: float, steer: float, seconds: float) -> AgentMode:
@@ -217,9 +241,9 @@ class Brain:
         if self.estop:
             raise RuntimeError("emergency stop is active")
         cfg = self.store.s
-        speed = max(-cfg.max_speed, min(cfg.max_speed, float(speed)))
-        steer = max(-30.0, min(30.0, float(steer)))
-        seconds = max(0.1, min(5.0, float(seconds)))
+        speed = max(-cfg.max_speed, min(cfg.max_speed, _finite(speed)))
+        steer = max(-30.0, min(30.0, _finite(steer)))
+        seconds = max(0.1, min(5.0, _finite(seconds, 0.1)))
         self.set_mode("agent")
         mode: AgentMode = self.modes["agent"]  # type: ignore[assignment]
         mode.maneuver(speed, steer, seconds)
@@ -244,6 +268,9 @@ class Brain:
                     healthy = True             # the tick failed, but the motors are commanded to stop
                 except Exception:  # noqa: BLE001
                     pass
+                # telemetry must not keep reporting the last (moving) command: the battery
+                # monitor and the UI read the speed from it
+                self.telemetry = {**self.telemetry, "speed": 0, "status": f"hardware error: {exc}"}
                 if self._errors in (1, 10, 100):
                     self.event(f"Hardware error: {exc}", "warn")
                 time.sleep(0.2)
@@ -337,6 +364,16 @@ class Brain:
                         self.manual_speed, self.manual_steer, self.manual_pan, self.manual_tilt,
                         objects, lane, fix, heading, self.closing_speed)
             cmd: Command = mode.step(s, cfg)
+            # every guard below compares `cmd.speed > 0`, which is False for NaN - and the
+            # hardware clamp turns NaN into full speed. A broken command means stop.
+            if not (math.isfinite(cmd.speed) and math.isfinite(cmd.steer)):
+                log.error("mode %s returned a non-finite command (%r, %r) - stopping",
+                          mode.name, cmd.speed, cmd.steer)
+                cmd.speed, cmd.steer = 0.0, 0.0
+            if cmd.pan is not None and not math.isfinite(cmd.pan):
+                cmd.pan = None
+            if cmd.tilt is not None and not math.isfinite(cmd.tilt):
+                cmd.tilt = None
             status = cmd.status
             if cmd.event:
                 self.event(cmd.event, say=True, key=cmd.event.split(" ")[0])

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -13,6 +14,7 @@ log = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DEFAULT_PATH = DATA_DIR / "settings.json"
+MAX_STR_LEN = 500           # no setting is longer; caps what a client can make us store and echo back
 
 
 @dataclass
@@ -135,17 +137,39 @@ class SettingsStore:
 
     def load(self) -> None:
         try:
-            self.s = self._applied(json.loads(self.path.read_text()))
+            self.s = self._applied(json.loads(self.path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             pass
         except Exception as exc:  # noqa: BLE001
             log.warning("could not read %s: %s (using defaults)", self.path, exc)
 
     def save(self) -> None:
+        """Write-to-temp, fsync, rename: a power cut leaves the old or the new file, never a
+        truncated one (ext4 may otherwise commit the rename before the data)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self.s), indent=2))
-        tmp.replace(self.path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(asdict(self.s), indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:                                  # make the rename itself durable (POSIX only)
+            fd = os.open(self.path.parent, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
     def to_dict(self) -> dict:
         return asdict(self.s)
@@ -155,7 +179,10 @@ class SettingsStore:
         replace the live ones once every key has been processed."""
         with self.lock:
             self.s = self._applied(data)      # one reference swap: readers see old or new, never a mix
-            self.save()
+            try:
+                self.save()
+            except OSError as exc:            # full / read-only SD card: keep driving on the new values
+                log.error("could not save %s: %s (settings apply until restart)", self.path, exc)
             return self.to_dict()
 
     def _applied(self, data: dict) -> Settings:
@@ -182,7 +209,11 @@ class SettingsStore:
                         continue
                     value = int(number) if isinstance(current, int) else number
                 else:
+                    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+                        continue                         # null, lists, objects: not a text setting
                     value = str(value)
+                    if len(value) > MAX_STR_LEN:
+                        continue
             except (TypeError, ValueError, OverflowError):
                 continue
             if key in Settings.LIMITS:

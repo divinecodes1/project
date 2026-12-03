@@ -40,6 +40,10 @@ from picar_os.routeguard.contract import (ACTIONS, API_PATH, CLASSES, DECISION_E
 log = logging.getLogger("routeguard.gateway")
 MAX_IMAGES = 4
 MAX_IMAGE_B64 = 400_000          # ~300 KB JPEG; low-detail images need far less
+MAX_BODY_BYTES = MAX_IMAGES * MAX_IMAGE_B64 + 256_000   # images + generous room for the JSON around them
+MAX_TRACKS = 64                  # per list (ahead, scan left, scan right); a real frame has a handful
+MAX_STR = 64                     # request_id, detector_version, track ids
+TARGET_STATIONS = ("station_a", "station_b")
 
 
 class ProviderError(Exception):
@@ -83,20 +87,23 @@ def validate_request(body: Any) -> tuple[DecisionRequest | None, str]:
         return None, "bad_mission_state"
     if req.line_state not in LINE_STATES:
         return None, "bad_line_state"
-    if not isinstance(req.target_station, str) or not isinstance(req.detector_version, str):
+    if not isinstance(req.target_station, str) or not isinstance(req.detector_version, str)             or len(req.detector_version) > MAX_STR:
         return None, "bad_strings"
+    if req.target_station not in TARGET_STATIONS:     # free text here would go straight into the prompt
+        return None, "bad_target_station"
     if not isinstance(req.ultrasonic_valid, bool):
         return None, "bad_ultrasonic_valid"
     if req.ultrasonic_cm is not None and (isinstance(req.ultrasonic_cm, bool) or not isinstance(req.ultrasonic_cm, (int, float))
                                           or not math.isfinite(req.ultrasonic_cm)):
         return None, "bad_ultrasonic_cm"
     if (not isinstance(req.grayscale, list) or len(req.grayscale) != 3
-            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in req.grayscale)):
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                       for v in req.grayscale)):
         return None, "bad_grayscale"
     if not isinstance(req.scan, dict) or set(req.scan) - {"left", "right"}:
         return None, "bad_scan"
     for tracks in [req.tracks, *req.scan.values()]:
-        if not isinstance(tracks, list) or not all(_track_ok(t) for t in tracks):
+        if not isinstance(tracks, list) or len(tracks) > MAX_TRACKS or not all(_track_ok(t) for t in tracks):
             return None, "bad_tracks"
     if not isinstance(req.images, list) or len(req.images) > MAX_IMAGES or not all(
             isinstance(i, str) and 0 < len(i) <= MAX_IMAGE_B64 for i in req.images):
@@ -104,13 +111,23 @@ def validate_request(body: Any) -> tuple[DecisionRequest | None, str]:
     return req, "ok"
 
 
+def _num_ok(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _track_ok(t: Any) -> bool:
     if not isinstance(t, dict) or t.get("label") not in CLASSES:
         return False
     box, score = t.get("box"), t.get("score")
+    tid, age = t.get("track_id"), t.get("age_s", 0)
+    # track_id and age_s are written into the model prompt: short, plain values only
+    if tid is not None and not (_num_ok(tid) or (isinstance(tid, str) and len(tid) <= MAX_STR)):
+        return False
+    if not _num_ok(age):
+        return False
     return (isinstance(box, (list, tuple)) and len(box) == 4
-            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in box)
-            and isinstance(score, (int, float)) and math.isfinite(score))
+            and all(_num_ok(v) for v in box)
+            and _num_ok(score))
 
 
 def has_pedestrian(req: DecisionRequest) -> bool:
@@ -289,7 +306,10 @@ def _cost_usd(tokens_in: int | None, tokens_out: int | None) -> float | None:
     p_in, p_out = os.environ.get("GATEWAY_PRICE_IN_PER_1M_USD"), os.environ.get("GATEWAY_PRICE_OUT_PER_1M_USD")
     if tokens_in is None or tokens_out is None or not p_in or not p_out:
         return None                     # unknown price -> not estimated, never guessed
-    return (tokens_in * float(p_in) + tokens_out * float(p_out)) / 1e6
+    try:
+        return (float(tokens_in) * float(p_in) + float(tokens_out) * float(p_out)) / 1e6
+    except (TypeError, ValueError):     # a typo in the price setting must not fail a served decision
+        return None
 
 
 def create_app(providers: dict[str, Any] | None = None, clock: Callable[[], float] = time.time) -> FastAPI:
@@ -307,8 +327,19 @@ def create_app(providers: dict[str, Any] | None = None, clock: Callable[[], floa
         if not _token_ok(request.headers.get("authorization", "")):
             return _error(401, "unauthorized")
         try:
-            body = await request.json()
+            declared = int(request.headers.get("content-length") or 0)
         except ValueError:
+            return _error(400, "bad_content_length")
+        if declared > MAX_BODY_BYTES:
+            return _error(413, "body_too_large")
+        raw = bytearray()
+        async for chunk in request.stream():          # also bounds chunked uploads without a length
+            raw += chunk
+            if len(raw) > MAX_BODY_BYTES:
+                return _error(413, "body_too_large")
+        try:
+            body = json.loads(bytes(raw))
+        except (ValueError, UnicodeDecodeError):
             return _error(422, "invalid_json")
         req, why = validate_request(body)
         if req is None:

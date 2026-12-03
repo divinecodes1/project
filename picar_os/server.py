@@ -51,6 +51,8 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 TLS_DIR = DATA_DIR / "tls"
 GRAY_READS = 12           # floor sensor reads per calibration sample...
 GRAY_READ_GAP = 0.04      # ...spread over ~0.5 s, so a car still being moved is caught
+MAX_BODY = 1 << 20        # 1 MiB: far above any real request, stops memory-exhaustion bodies
+SERVOS = ("steer", "pan", "tilt")
 
 
 def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None,
@@ -59,6 +61,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
                scout: Scout | None = None, rear: Camera | None = None,
                vla: VLAPilot | None = None, routeguard: RouteGuard | None = None) -> Flask:
     app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
+    app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
     hw, cam, store = brain.hw, brain.cam, brain.store
     gps, mission, perception, speech = brain.gps, brain.mission, brain.perception, brain.speech
     floor_cal, floor_lock = FloorCalibration(), threading.Lock()
@@ -78,6 +81,39 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
         if not math.isfinite(num):
             raise ValueError(f"{name} must be a finite number")
         return num
+
+    def number(value, name: str, default: float) -> float:
+        """An optional finite number: missing/null gives `default`, anything else must be finite.
+        Python's JSON parser accepts NaN/Infinity, and NaN slips through min/max clamps
+        (max(-1, min(1, nan)) == 1.0 - full speed), so they never reach the control code."""
+        return default if value is None else finite(value, name)
+
+    def opt_number(value, name: str) -> float | None:
+        return None if value is None else finite(value, name)
+
+    def integer(value, name: str, default: int) -> int:
+        num = number(value, name, default)
+        if num != int(num):
+            raise ValueError(f"{name} must be a whole number")
+        return int(num)
+
+    def flag(value, default: bool) -> bool:
+        """JSON booleans, 0/1 and "true"/"false" strings; anything unrecognised is `default`
+        (bool("false") would be True)."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return value != 0
+        if isinstance(value, str):
+            v = value.strip().lower()
+            if v in ("1", "true", "yes", "on"):
+                return True
+            if v in ("0", "false", "no", "off"):
+                return False
+        return default
+
+    def opt_str(value) -> str | None:
+        return None if value is None or value == "" else str(value)
 
     def same_origin(origin: str) -> bool:
         """True if the browser's Origin header names this very server (scheme://host[:port])."""
@@ -111,6 +147,20 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
         if pin and not hmac.compare_digest(request.headers.get("X-Pin", "").encode(), pin.encode()):
             return jsonify(error="PIN required"), 401
         return None
+
+    @app.after_request
+    def security_headers(resp):
+        # the UI has drive, E-stop and power buttons: no framing (clickjacking), no MIME sniffing
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.path.startswith("/api/"):
+            resp.headers.setdefault("Cache-Control", "no-store")
+        return resp
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return jsonify(error="request body too large"), 413
 
     @app.errorhandler(ValueError)
     def bad_value(exc):
@@ -194,19 +244,19 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     @app.post("/api/drive")
     def api_drive():
         b = body()
-        brain.manual_drive(b.get("speed", 0), b.get("steer", 0))
+        brain.manual_drive(number(b.get("speed"), "speed", 0.0), number(b.get("steer"), "steer", 0.0))
         return jsonify(ok=True)
 
     @app.post("/api/look")
     def api_look():
         b = body()
-        brain.manual_look(b.get("pan", 0), b.get("tilt", 0))
+        brain.manual_look(number(b.get("pan"), "pan", 0.0), number(b.get("tilt"), "tilt", 0.0))
         return jsonify(ok=True)
 
     @app.post("/api/mode")
     def api_mode():
         name = body().get("mode", "")
-        if name not in brain.modes or brain.modes[name].hidden:
+        if not isinstance(name, str) or name not in brain.modes or brain.modes[name].hidden:
             return jsonify(error=f"unknown mode {name!r}"), 400
         if brain.estop and name != "manual":
             return jsonify(error="Release the emergency stop first"), 409
@@ -217,7 +267,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.post("/api/estop")
     def api_estop():
-        on = bool(body().get("on", True))
+        on = flag(body().get("on"), True)       # unreadable -> stop (the safe side)
         if on and hub:
             hub.cancel()
         brain.set_estop(on)
@@ -242,8 +292,9 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.post("/api/compass")
     def api_compass():
+        heading = number(body().get("heading"), "heading", 0.0)
         if gps:
-            gps.update_compass(float(body().get("heading", 0)) % 360)
+            gps.update_compass(heading % 360)
         return jsonify(ok=True)
 
     @app.get("/api/gps/track")
@@ -258,7 +309,10 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             if action == "add":
                 mission.add(finite(b.get("lat"), "lat"), finite(b.get("lon"), "lon"), b.get("name"))
             elif action == "set":
-                mission.set(b.get("waypoints", []))
+                wps = b.get("waypoints", [])
+                if not isinstance(wps, list) or len(wps) > 1000:
+                    raise ValueError("waypoints must be a list of up to 1000 {lat, lon, name}")
+                mission.set(wps)
             elif action == "clear":
                 if brain.mode.name == "navigate":
                     brain.set_mode("manual")
@@ -306,7 +360,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.post("/api/battery/charge_mode")
     def api_charge_mode():
-        on = bool(body().get("on", True))
+        on = flag(body().get("on"), True)
         if on and brain.estop:
             return jsonify(error="Release the emergency stop first"), 409
         brain.set_mode("charge" if on else "manual")
@@ -321,7 +375,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     def api_sim_charger():
         if not hw.simulated:
             return jsonify(error="only available in simulation"), 409
-        hw.sim_charger = bool(body().get("on", True))
+        hw.sim_charger = flag(body().get("on"), True)
         return jsonify(ok=True, sim_charger=hw.sim_charger)
 
     # ------------------------------------------------------------- Azure cloud services
@@ -338,8 +392,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             store.update({k: b[k] for k in ("azure_region", "azure_vision_endpoint", "azure_voice",
                                             "cloud_stt", "cloud_vision", "azure_openai_endpoint",
                                             "azure_openai_deployment", "azure_brain_effort", "ai_brain") if k in b})
-            keys = {k: (str(b[k]).strip() or None) for k in ("azure_ai_key", "azure_vision_key", "azure_maps_key",
-                                                             "azure_openai_key") if k in b}
+            keys = {k: (str(b[k] if b[k] is not None else "").strip() or None)
+                    for k in ("azure_ai_key", "azure_vision_key", "azure_maps_key", "azure_openai_key") if k in b}
             for k, v in keys.items():
                 if v and (len(v) < 20 or " " in v):
                     raise ValueError(f"{k.replace('_', ' ')} doesn't look like an Azure key")
@@ -384,7 +438,10 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             import time as _t
             t0 = _t.time()
             data = hub.azure_brain._post([{"role": "user", "content": "Reply with exactly: brain online"}])
-            reply = data["choices"][0]["message"].get("content") or ""
+            try:
+                reply = str(data["choices"][0]["message"].get("content") or "")
+            except (KeyError, IndexError, TypeError, AttributeError):
+                return jsonify(error="Azure OpenAI sent an unexpected reply"), 502
             return jsonify(ok=True, detail=f"{hub.azure_brain.model_label} answered “{reply.strip()}” "
                                            f"in {_t.time() - t0:.1f} s")
         return jsonify(error="service must be speech|vision|maps|brain"), 400
@@ -428,7 +485,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             else:
                 if brain.estop:
                     return jsonify(error="Release the emergency stop first"), 409
-                scout.start(b.get("minutes"))
+                scout.start(opt_number(b.get("minutes"), "minutes"))
         return jsonify(scout.status())
 
     @app.route("/api/vla", methods=["GET", "POST"])
@@ -442,7 +499,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             else:
                 if brain.estop:
                     return jsonify(error="Release the emergency stop first"), 409
-                vla.start(b.get("instruction", ""), b.get("minutes"))
+                vla.start(str(b.get("instruction") or ""), opt_number(b.get("minutes"), "minutes"))
         return jsonify(vla.status())
 
     # ------------------------------------------------------------- teleop dataset recorder (training/vla/README.md)
@@ -460,7 +517,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             brain.set_mode("manual")           # recording is for hand driving; autopilots stay off
         teleop.start(str(b.get("task", "")), str(b.get("operator", "")), str(b.get("scene", "")),
                      str(b.get("lighting", "")), str(b.get("notes", "")),
-                     rate_hz=float(b.get("rate_hz", 10)), image_width=int(b.get("image_width", 320)))
+                     rate_hz=number(b.get("rate_hz"), "rate_hz", 10.0),
+                     image_width=integer(b.get("image_width"), "image_width", 320))
         return jsonify(teleop.status())
 
     @app.post("/api/teleop/stop")
@@ -472,7 +530,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.post("/api/teleop/erase")
     def teleop_erase():
-        n = teleop.erase_last(float(body().get("seconds", 5)))
+        n = teleop.erase_last(number(body().get("seconds"), "seconds", 5.0))
         return jsonify(erased=n, **teleop.status())
 
     @app.get("/api/teleop/episodes")
@@ -497,11 +555,13 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     @app.post("/api/routeguard/start")
     def rg_start():
         b = body()
+        rg = need_rg()
+        target, mode = opt_str(b.get("target")), opt_str(b.get("mode"))
         if hub:
             hub.cancel()                    # one driver at a time
         if vla:
             vla.stop("RouteGuard mission started")
-        return jsonify(need_rg().start(b.get("target") or None, b.get("mode") or None))
+        return jsonify(rg.start(target, mode))
 
     @app.post("/api/routeguard/stop")
     def rg_stop():
@@ -540,7 +600,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
             abort(404)
         try:
             folder = rg.session_dir(request.args.get("session", "")) / "images"
-        except LookupError:
+        except (LookupError, ValueError):   # unknown or malformed session id
             abort(404)
         return send_from_directory(folder, name)
 
@@ -615,7 +675,14 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
         frame = source.snapshot()
         if frame is None:
             return jsonify(error="camera not available"), 503
-        name = system.save_photo(cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return jsonify(error="could not encode the photo"), 500
+        try:
+            name = system.save_photo(jpeg.tobytes())
+        except OSError as exc:
+            log.warning("saving photo failed: %s", exc)
+            return jsonify(error="could not save the photo (disk full?)"), 507
         brain.event(f"Photo saved: {name}")
         return jsonify(ok=True, name=name, url=f"/photos/{name}")
 
@@ -625,7 +692,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
 
     @app.get("/photos/<name>")
     def photo(name: str):
-        if "/" in name or not name.endswith(".jpg"):
+        if "/" in name or "\\" in name or not name.endswith(".jpg"):
             abort(404)
         return send_from_directory(system.PHOTO_DIR, name)
 
@@ -634,6 +701,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
         action = body().get("action")
         if action not in ("reboot", "shutdown"):
             return jsonify(error="action must be reboot or shutdown"), 400
+        if hw.simulated:                     # never reboot the laptop running the simulator
+            return jsonify(error="not available in simulation"), 409
         brain.set_estop(True)
         brain.event(f"System {action} requested", "warn")
         if speech:
@@ -657,17 +726,20 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     @app.post("/api/calibration/servo")
     def cal_servo():
         b = body()
+        servo, offset, save = b.get("servo"), number(b.get("offset"), "offset", 0.0), flag(b.get("save"), False)
+        if servo not in SERVOS:
+            raise ValueError("servo must be steer, pan or tilt")
         if brain.mode.name != "calibrate":
             brain.set_mode("calibrate")
-        hw.set_servo_offset(str(b.get("servo")), float(b.get("offset", 0)), bool(b.get("save", False)))
-        if b.get("save"):
-            brain.event(f"Saved {b.get('servo')} servo offset {float(b.get('offset', 0)):+.1f} deg")
+        hw.set_servo_offset(servo, offset, save)
+        if save:
+            brain.event(f"Saved {servo} servo offset {offset:+.1f} deg")
         return jsonify(hw.calibration())
 
     @app.post("/api/calibration/motor")
     def cal_motor():
         b = body()
-        hw.set_motor_direction(int(b.get("motor", 0)), int(b.get("value", 0)))
+        hw.set_motor_direction(integer(b.get("motor"), "motor", 0), integer(b.get("value"), "value", 0))
         brain.event(f"Saved motor {b.get('motor')} direction {b.get('value')}")
         return jsonify(hw.calibration())
 
@@ -675,7 +747,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     def cal_motor_test():
         if brain.estop:
             return jsonify(error="Release the emergency stop first"), 409
-        brain.motor_test(float(body().get("seconds", 2)))
+        brain.motor_test(number(body().get("seconds"), "seconds", 2.0))
         return jsonify(ok=True)
 
     @app.post("/api/calibration/grayscale")

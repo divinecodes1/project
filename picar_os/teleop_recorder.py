@@ -40,6 +40,8 @@ log = logging.getLogger("picar.teleop")
 
 TELEOP_DIR = DATA_DIR / "teleop"
 RESULTS = ("success", "failure", "discard")
+MIN_FREE_BYTES = 200 * 1024 * 1024    # stop writing steps below this much free disk (keep the OS alive)
+DISK_CHECK_S = 2.0
 
 
 @dataclass
@@ -123,6 +125,10 @@ class TeleopRecorder:
         self.skip_idle_s = 2.0            # drop steps after the car has been still this long
         self.require_manual = True
         self.last_error: str | None = None
+        self.min_free_bytes = MIN_FREE_BYTES
+        self._disk_t = -1e9
+        self._disk_ok = True
+        self._rate_hz = 10.0
 
     # ------------------------------------------------------------- control
     @property
@@ -134,27 +140,40 @@ class TeleopRecorder:
         task = " ".join(str(task).split())
         if not task:
             raise ValueError("give the episode a task instruction, e.g. 'drive to the red box'")
-        if self.recording:
-            raise RuntimeError("already recording - stop the current episode first")
-        rate_hz = max(1.0, min(20.0, float(rate_hz)))     # the control loop runs at 20 Hz
+        try:
+            rate_hz = float(rate_hz)
+            image_width = int(float(image_width))
+        except (TypeError, ValueError):
+            raise ValueError("rate_hz and image_width must be numbers") from None
+        if rate_hz != rate_hz:                                   # NaN
+            raise ValueError("rate_hz must be a number")
+        rate_hz = max(1.0, min(20.0, rate_hz))                   # the control loop runs at 20 Hz
         image_width = int(max(160, min(640, image_width)))
-        now_wall = self.wall()
-        ep_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_wall)) + "-" + _slug(task)
-        d = self.base_dir / ep_id
-        (d / "front").mkdir(parents=True, exist_ok=True)
-        if self.rear_cam is not None:
-            (d / "rear").mkdir(exist_ok=True)
-        ep = Episode(ep_id, task, operator.strip(), scene.strip(), lighting.strip(), notes.strip(),
-                     rate_hz, image_width, now_wall, software={"recorder": 1})
-        with self.lock:
-            self.episode, self.dir = ep, d
-            self._steps_f = open(d / "steps.jsonl", "a", encoding="utf-8")
+        with self.lock:                  # check and claim atomically: two app requests can't both start
+            if self.episode is not None:
+                raise RuntimeError("already recording - stop the current episode first")
+            now_wall = self.wall()
+            base_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_wall)) + "-" + _slug(task)
+            ep_id, n = base_id, 1
+            while (self.base_dir / ep_id).exists():       # same task in the same second: never append
+                n += 1                                     # to (and corrupt) another episode's steps
+                ep_id = f"{base_id}-{n}"
+            d = self.base_dir / ep_id
+            (d / "front").mkdir(parents=True, exist_ok=True)
+            if self.rear_cam is not None:
+                (d / "rear").mkdir(exist_ok=True)
+            steps_f = open(d / "steps.jsonl", "a", encoding="utf-8")   # fails before any state changes
+            ep = Episode(ep_id, task, operator.strip(), scene.strip(), lighting.strip(), notes.strip(),
+                         rate_hz, image_width, now_wall, software={"recorder": 1})
+            self.episode, self.dir, self._steps_f = ep, d, steps_f
             self._t0 = self.clock()
             self._last_seq = {"front": None, "rear": None}
             self._idle_since = None
             self.last_error = None
+            self._disk_t = -1e9
         self._write_meta()
         self._stop.clear()
+        self._rate_hz = rate_hz
         self._thread = threading.Thread(target=self._run, name="teleop-recorder", daemon=True)
         self._thread.start()
         log.info("recording episode %s: %s", ep_id, task)
@@ -194,23 +213,40 @@ class TeleopRecorder:
             ep, d = self.episode, self.dir
             if ep is None or self._steps_f is None:
                 return 0
+            seconds = float(seconds)
+            if seconds != seconds:                    # NaN would erase nothing silently
+                raise ValueError("seconds must be a number")
             self._steps_f.flush()
             path = d / "steps.jsonl"
             lines = path.read_text(encoding="utf-8").splitlines()
-            cutoff = (self.clock() - self._t0) - max(0.0, float(seconds))
+            cutoff = (self.clock() - self._t0) - max(0.0, seconds)
             keep, drop = [], []
             for line in lines:
-                (drop if json.loads(line)["t"] >= cutoff else keep).append(line)
-            for line in drop:
-                rec = json.loads(line)
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    t = float(rec["t"])
+                except (ValueError, KeyError, TypeError):
+                    continue                          # a torn line (disk full / power cut): drop it
+                (drop if t >= cutoff else keep).append((line, rec))
+            for _, rec in drop:
                 for key in ("front", "rear"):
                     if rec.get(key):
                         (d / rec[key]).unlink(missing_ok=True)
                         ep.front_frames -= key == "front"
                         ep.rear_frames -= key == "rear"
+            # rewrite atomically: a power cut mid-erase must not lose the whole episode
+            tmp = d / "steps.jsonl.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("".join(x + "\n" for x, _ in keep))
+                f.flush()
+                os.fsync(f.fileno())
             self._steps_f.close()
-            path.write_text("".join(x + "\n" for x in keep), encoding="utf-8")
-            self._steps_f = open(path, "a", encoding="utf-8")
+            try:
+                os.replace(tmp, path)
+            finally:
+                self._steps_f = open(path, "a", encoding="utf-8")   # never leave a closed file behind
             ep.steps -= len(drop)
             ep.erased += len(drop)
         self._write_meta()
@@ -228,7 +264,7 @@ class TeleopRecorder:
 
     # ------------------------------------------------------------- loop
     def _run(self) -> None:
-        period = 1.0 / self.episode.rate_hz
+        period = 1.0 / self._rate_hz          # not self.episode: stop() may already have cleared it
         if self.rear_cam is not None:
             try:
                 self.rear_cam._demand(wait=2.0)       # wake the on-demand rear camera before step 0
@@ -274,6 +310,8 @@ class TeleopRecorder:
                 if now - self._idle_since > self.skip_idle_s:
                     ep.skipped_idle += 1
                     return False
+            if not self._disk_space_ok(d, now):
+                return False
             n = ep.steps
             front, fseq = self._save_frame(self.front_cam, "front", n, ep.image_width, d)
             rear, rseq = self._save_frame(self.rear_cam, "rear", n, ep.image_width, d)
@@ -297,9 +335,29 @@ class TeleopRecorder:
             self._steps_f.write(json.dumps(asdict(step)) + "\n")
             self._steps_f.flush()                     # a battery cut loses at most one step
             ep.steps += 1
-        if ep.steps % 50 == 0:
+            steps = ep.steps
+        if steps % 50 == 0:
             self._write_meta()
         return True
+
+    def _disk_space_ok(self, d: Path, now: float) -> bool:
+        """False (and last_error set) while the disk is nearly full: a full SD card corrupts the step
+        log, leaves half-written JPEGs and can take down the OS itself. Checked every DISK_CHECK_S."""
+        if now - self._disk_t >= DISK_CHECK_S:
+            self._disk_t = now
+            try:
+                free = shutil.disk_usage(d).free
+            except OSError:
+                free = None
+            ok = free is None or free >= self.min_free_bytes
+            if not ok and self._disk_ok:
+                log.error("teleop recorder: disk almost full (%d MB free) - not recording steps", free // 2**20)
+            if not ok:
+                self.last_error = f"disk almost full ({free // 2**20} MB free) - recording paused"
+            elif not self._disk_ok and self.last_error and self.last_error.startswith("disk almost full"):
+                self.last_error = None
+            self._disk_ok = ok
+        return self._disk_ok
 
     @staticmethod
     def _gps(brain) -> tuple[dict | None, float | None, str | None]:
@@ -344,8 +402,12 @@ class TeleopRecorder:
             return None, seq
         rel = f"{name}/{n:06d}.jpg"
         tmp = d / (rel + ".tmp")
-        tmp.write_bytes(buf.tobytes())
-        os.replace(tmp, d / rel)
+        try:
+            tmp.write_bytes(buf.tobytes())
+            os.replace(tmp, d / rel)
+        except OSError:
+            tmp.unlink(missing_ok=True)                # no half-written JPEGs left behind (disk full)
+            raise
         return rel, seq
 
     def _write_meta(self, ep: Episode | None = None, d: Path | None = None) -> None:
@@ -356,7 +418,10 @@ class TeleopRecorder:
                 return
             data = json.dumps(asdict(ep), indent=2)
         tmp = d / "episode.json.tmp"
-        tmp.write_text(data, encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())                       # the rename must never expose an empty file
         os.replace(tmp, d / "episode.json")
 
 

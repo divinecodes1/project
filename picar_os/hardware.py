@@ -8,6 +8,7 @@ to a simulation so the web UI can still be developed and tested.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import pwd
 import random
@@ -114,6 +115,12 @@ class Hardware:
     # ------------------------------------------------------------------ motion
     def drive(self, speed: float, steer: float) -> None:
         """speed -100..100 (positive = forward), steer -30..30 degrees."""
+        # clamp() turns NaN into the upper limit (full speed / full lock): treat it as stop
+        if not math.isfinite(speed):
+            log.error("non-finite drive speed %r - stopping", speed)
+            speed = 0.0
+        if not math.isfinite(steer):
+            steer = 0.0
         speed = round(clamp(speed, -100, 100))
         steer = round(clamp(steer, -self.STEER_LIMIT, self.STEER_LIMIT), 1)
         now = time.monotonic()
@@ -152,6 +159,8 @@ class Hardware:
         return bool(self._cmd_speed) or bool(self._speed)
 
     def look(self, pan: float, tilt: float) -> None:
+        pan = pan if math.isfinite(pan) else 0.0
+        tilt = tilt if math.isfinite(tilt) else 0.0
         pan = round(clamp(pan, *self.PAN_LIMIT), 1)
         tilt = round(clamp(tilt, *self.TILT_LIMIT), 1)
         with self.lock:
@@ -298,4 +307,14 @@ class Hardware:
         self._sonar_running = False
         with self.lock:
             if self.px:
-                self.px.reset()
+                # stop the wheels first: reset() also moves the servos and may fail half-way
+                try:
+                    self.px.stop()
+                except Exception as exc:  # noqa: BLE001
+                    log.error("motor stop on close failed: %s", exc)
+                try:
+                    self.px.reset()
+                except Exception as exc:  # noqa: BLE001
+                    log.error("hardware reset on close failed: %s", exc)
+            self._speed = 0
+            self._cmd_speed = 0.0

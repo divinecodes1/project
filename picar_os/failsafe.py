@@ -43,6 +43,8 @@ def sd_notify(message: str) -> bool:
         addr = "\0" + addr[1:]                    # abstract namespace socket
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            # called from the 20 Hz control loop: a full socket buffer must never block it
+            s.setblocking(False)
             s.connect(addr)
             s.sendall(message.encode())
         return True
@@ -96,6 +98,10 @@ class LoopWatchdog:
             log.warning("control-loop stall watchdog disabled by PICAR_WATCHDOG=0")
         elif arm:
             self.armed = True
+            if self._last_beat is None:
+                # start the clock now: a control loop that hangs in its very first tick
+                # (stuck I2C at start-up) never beats, and would otherwise never trip
+                self._last_beat = self.clock()
 
     def start(self) -> None:
         self._running = True
@@ -104,6 +110,7 @@ class LoopWatchdog:
 
     def stop(self) -> None:
         self._running = False
+        self.armed = False                         # a deliberate shutdown (loop stopped) is not a stall
         sd_notify("STOPPING=1")
 
     def beat(self) -> None:
@@ -136,11 +143,14 @@ class LoopWatchdog:
             time.sleep(CHECK_S)
 
     def _stop_and_exit(self, reason: str) -> None:
-        log.critical("FAIL-SAFE: %s - resetting the motor controller and restarting PiCar OS", reason)
+        # Stop the wheels before anything that takes a lock: the stalled thread may hold the
+        # logging handler lock (e.g. blocked writing to a full stdout pipe), and logging first
+        # - or logging.shutdown(), which takes every handler lock - would hang right here.
         ok = reset_motor_controller()
         self._record(reason, ok)
         sd_notify(f"STATUS=fail-safe: {reason}")
-        logging.shutdown()
+        log.critical("FAIL-SAFE: %s - motor controller reset %s, restarting PiCar OS",
+                     reason, "ok" if ok else "FAILED")
         os._exit(EXIT_CODE)                        # no clean-up: the stuck thread may hold every lock
 
     def _record(self, reason: str, motor_reset: bool) -> None:

@@ -31,15 +31,25 @@ def ip_addresses() -> list[str]:
         return []
 
 
+def _num(text: str | None, conv=float):
+    """First whitespace-separated field of `text` as a number, or None if missing/garbled."""
+    try:
+        return conv(text.split()[0]) if text else None
+    except (ValueError, IndexError):
+        return None
+
+
 def info() -> dict:
-    temp = _read("/sys/class/thermal/thermal_zone0/temp")
-    uptime = _read("/proc/uptime")
-    load = _read("/proc/loadavg")
+    temp = _num(_read("/sys/class/thermal/thermal_zone0/temp"), int)
+    uptime = _num(_read("/proc/uptime"))
+    load = _num(_read("/proc/loadavg"))
     mem = {}
     for line in (_read("/proc/meminfo") or "").splitlines():
         k, _, v = line.partition(":")
         if k in ("MemTotal", "MemAvailable"):
-            mem[k] = int(v.split()[0]) // 1024
+            kb = _num(v, int)
+            if kb is not None:
+                mem[k] = kb // 1024
     throttled = None
     if shutil.which("vcgencmd"):
         try:
@@ -48,16 +58,19 @@ def info() -> dict:
             throttled = int(out.strip().split("=")[1], 16)
         except Exception:  # noqa: BLE001
             pass
-    disk = shutil.disk_usage("/")
+    try:
+        disk_free = round(shutil.disk_usage("/").free / 1e9, 1)
+    except OSError:
+        disk_free = None
     return {
         "hostname": socket.gethostname(),
         "ips": ip_addresses(),
-        "cpu_temp": round(int(temp) / 1000, 1) if temp else None,
-        "uptime_s": int(float(uptime.split()[0])) if uptime else None,
-        "load": float(load.split()[0]) if load else None,
+        "cpu_temp": round(temp / 1000, 1) if temp is not None else None,
+        "uptime_s": int(uptime) if uptime is not None else None,
+        "load": load,
         "mem_total_mb": mem.get("MemTotal"),
         "mem_avail_mb": mem.get("MemAvailable"),
-        "disk_free_gb": round(disk.free / 1e9, 1),
+        "disk_free_gb": disk_free,
         "undervoltage_now": bool(throttled & 0x1) if throttled is not None else None,
         "throttled_now": bool(throttled & 0x4) if throttled is not None else None,
     }
@@ -84,10 +97,26 @@ def speak(text: str, enable_speaker=None) -> bool:
     return True
 
 
+_photo_lock = threading.Lock()
+
+
 def save_photo(jpeg: bytes) -> str:
-    PHOTO_DIR.mkdir(parents=True, exist_ok=True)
-    name = datetime.now().strftime("%Y%m%d-%H%M%S") + ".jpg"
-    (PHOTO_DIR / name).write_bytes(jpeg)
+    """Save a JPEG under a new name (two photos in the same second no longer overwrite each
+    other); written to a temp file and renamed, so a power cut never leaves a half photo."""
+    with _photo_lock:
+        PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        name, n = stamp + ".jpg", 1
+        while (PHOTO_DIR / name).exists():
+            n += 1
+            name = f"{stamp}-{n}.jpg"
+        tmp = PHOTO_DIR / (name + ".part")
+        try:
+            tmp.write_bytes(jpeg)
+            tmp.replace(PHOTO_DIR / name)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return name
 
 
@@ -105,6 +134,12 @@ def power(action: str) -> None:
 
     def later() -> None:
         time.sleep(1.5)
-        subprocess.run(cmd)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                log.error("%s failed (exit %d): %s", action, res.returncode,
+                          (res.stderr or "").strip()[:200] or "is passwordless sudo allowed for systemctl?")
+        except Exception as exc:  # noqa: BLE001 - no sudo/systemctl (dev machine), timeout
+            log.error("%s failed: %s", action, exc)
 
     threading.Thread(target=later, daemon=True).start()

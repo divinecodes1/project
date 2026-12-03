@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -30,9 +31,29 @@ GRAY_MAX = 4095.0
 
 
 def load_episode(d: Path) -> tuple[dict, list[dict]]:
+    """An episode's meta and steps. A torn line (battery cut while recording) is skipped instead of
+    making the whole episode unreadable; the recorder promises such a cut loses at most one step."""
     meta = json.loads((d / "episode.json").read_text(encoding="utf-8"))
-    steps = [json.loads(x) for x in (d / "steps.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    steps = []
+    for x in (d / "steps.jsonl").read_text(encoding="utf-8").splitlines():
+        if not x.strip():
+            continue
+        try:
+            s = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(s, dict):
+            steps.append(s)
     return meta, steps
+
+
+def _num(v, default: float = 0.0) -> float:
+    """Finite float or default: NaN/inf/garbage in a log must not reach the training tensors."""
+    try:
+        out = float(v)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
 
 
 def episodes(src: Path, results: set[str] | None = None) -> list[tuple[Path, dict, list[dict]]]:
@@ -51,27 +72,31 @@ def episodes(src: Path, results: set[str] | None = None) -> list[tuple[Path, dic
 
 
 def state_vector(s: dict) -> list[float]:
-    us = s.get("ultrasonic_cm")
-    valid = us is not None and bool(s.get("sonar_ok", True))
+    us = _num(s.get("ultrasonic_cm"), math.nan)
+    valid = math.isfinite(us) and bool(s.get("sonar_ok", True))
     g = (list(s.get("grayscale") or []) + [0, 0, 0])[:3]
     line = (list(s.get("line") or []) + [0, 0, 0])[:3]
-    return [min(float(us), 300.0) / 300.0 if valid else 1.0, 1.0 if valid else 0.0,
-            max(-100.0, min(100.0, float(s.get("closing_speed") or 0.0))) / 100.0,
-            *(min(max(float(v), 0.0), GRAY_MAX) / GRAY_MAX for v in g),
-            *(float(v) for v in line), 1.0 if s.get("cliff") else 0.0,
-            float(s.get("pan") or 0.0) / 90.0, float(s.get("tilt") or 0.0) / 65.0]
+    return [min(max(us, 0.0), 300.0) / 300.0 if valid else 1.0, 1.0 if valid else 0.0,
+            max(-100.0, min(100.0, _num(s.get("closing_speed")))) / 100.0,
+            *(min(max(_num(v), 0.0), GRAY_MAX) / GRAY_MAX for v in g),
+            *(_num(v) for v in line), 1.0 if s.get("cliff") else 0.0,
+            _num(s.get("pan")) / 90.0, _num(s.get("tilt")) / 65.0]
 
 
 def action_vector(s: dict) -> list[float]:
-    return [float(s.get("speed") or 0.0) / 100.0, float(s.get("steer") or 0.0) / 30.0,
-            float(s.get("pan") or 0.0) / 90.0, float(s.get("tilt") or 0.0) / 65.0]
+    return [_num(s.get("speed")) / 100.0, _num(s.get("steer")) / 30.0,
+            _num(s.get("pan")) / 90.0, _num(s.get("tilt")) / 65.0]
 
 
-def usable_steps(steps: list[dict], cam: str, drop_intervened: bool) -> list[tuple[dict, str]]:
-    """(step, image path) pairs; stale camera steps reuse the last image, steps before the first image are dropped."""
+def usable_steps(steps: list[dict], cam: str, drop_intervened: bool,
+                 d: Path | None = None) -> list[tuple[dict, str]]:
+    """(step, image path) pairs; stale camera steps reuse the last image, steps before the first image are dropped.
+    An image that is missing on disk (erased, or lost in a power cut) counts as no fresh frame."""
     out, last = [], None
     for s in steps:
-        last = s.get(cam) or last
+        img = s.get(cam)
+        if img and (d is None or (d / img).is_file()):
+            last = img
         if last is None:
             continue
         if drop_intervened and s.get("intervention"):
@@ -123,9 +148,10 @@ def convert(src: Path, out: Path, repo_id: str, results: set[str], drop_interven
     if len(fps) != 1:
         raise SystemExit(f"episodes use different rates {fps}; convert each rate separately")
     has_rear = use_rear and all(any(s.get("rear") for s in st) for _, _, st in eps)
-    first_dir, _, first_steps = eps[0]
-    first_img = next(s["front"] for s in first_steps if s.get("front"))
-    h, w = np.asarray(Image.open(first_dir / first_img)).shape[:2]
+    first = next(((d, img) for d, _, st in eps for _, img in usable_steps(st, "front", False, d)), None)
+    if first is None:
+        raise SystemExit("no episode has a front camera image")
+    h, w = np.asarray(Image.open(first[0] / first[1])).shape[:2]
     features = {
         "observation.images.front": {"dtype": "video", "shape": (h, w, 3), "names": ["height", "width", "channels"]},
         "observation.state": {"dtype": "float32", "shape": (len(STATE_NAMES),), "names": list(STATE_NAMES)},
@@ -137,18 +163,22 @@ def convert(src: Path, out: Path, repo_id: str, results: set[str], drop_interven
                                robot_type="picar_x", use_videos=True)
     n_eps = 0
     for d, meta, steps in eps:
-        rows = usable_steps(steps, "front", drop_intervened)
+        rows = usable_steps(steps, "front", drop_intervened, d)
         last_rear = None
         if len(rows) < 10:
             print(f"skip {d.name}: only {len(rows)} usable steps")
             continue
         for s, front in rows:
-            frame = {"observation.images.front": np.asarray(Image.open(d / front).convert("RGB")),
+            img = Image.open(d / front).convert("RGB")
+            if img.size != (w, h):            # every frame must match the declared feature shape
+                img = img.resize((w, h))
+            frame = {"observation.images.front": np.asarray(img),
                      "observation.state": np.asarray(state_vector(s), dtype=np.float32),
                      "action": np.asarray(action_vector(s), dtype=np.float32),
                      "task": meta["task"]}
             if has_rear:
-                last_rear = s.get("rear") or last_rear
+                if s.get("rear") and (d / s["rear"]).is_file():
+                    last_rear = s["rear"]
                 if last_rear is None:
                     frame["observation.images.rear"] = np.zeros((h, w, 3), np.uint8)
                 else:

@@ -225,7 +225,7 @@ def draw(scr, car: Car, rec: TeleopRecorder, c: Controls, msg: str) -> None:
         + ("   E-STOP" if t.get("estop") else ""),
         f"ultrasonic {t.get('distance')} cm   closing {t.get('closing_speed')} cm/s   ok {t.get('sonar_ok')}",
         f"grayscale  {t.get('grayscale')}   line {t.get('line')}   edge {t.get('cliff')}   battery {t.get('battery_soc')} %",
-        f"safety     {iv.get('layer') + ': ' + iv.get('reason') if isinstance(iv, dict) else '-'}",
+        f"safety     {str(iv.get('layer')) + ': ' + str(iv.get('reason')) if isinstance(iv, dict) else '-'}",
         f"cameras    front {'ok' if car.cam.available else 'MISSING'}   rear {'ok' if car.rear and car.rear.available else 'off'}"
         f"   objects {len(car.cam.ai_detections) if car.cam.ai_model else 'off'}",
         f"gps        {gps_line(car)}",

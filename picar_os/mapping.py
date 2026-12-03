@@ -59,6 +59,13 @@ class OccupancyGrid:
         dc = int(round((x - self.cx) / self.res))
         dr = int(round((self.cy - y) / self.res))
         new = np.zeros_like(self.L)
+        if abs(dr) >= self.n or abs(dc) >= self.n:
+            # nothing overlaps (a pose jump, e.g. the EKF re-anchoring). The slicing below would
+            # wrap around with a negative stop index and fail to broadcast.
+            self.L = new
+            self.cx += dc * self.res
+            self.cy -= dr * self.res
+            return
         src = self.L[max(0, dr):self.n + min(0, dr), max(0, dc):self.n + min(0, dc)]
         new[max(0, -dr):max(0, -dr) + src.shape[0], max(0, -dc):max(0, -dc) + src.shape[1]] = src
         self.L = new
@@ -68,6 +75,10 @@ class OccupancyGrid:
     # ------------------------------------------------------------ update
     def update(self, x: float, y: float, heading_deg: float, distance_cm: float | None) -> None:
         """Integrate one sonar reading taken at pose (x, y, heading)."""
+        if not all(math.isfinite(v) for v in (x, y, heading_deg)):
+            return                                 # a diverged pose must not poison the map
+        if distance_cm is not None and not (math.isfinite(distance_cm) and distance_cm > 0):
+            distance_cm = None
         with self.lock:
             self._recentre(x, y)
             b = math.radians(heading_deg)

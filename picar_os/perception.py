@@ -129,7 +129,9 @@ class LaneDetector:
     def detect(self, frame_bgr: np.ndarray) -> Lane | None:
         h, w = frame_bgr.shape[:2]
         y0 = int(h * self.ROI_TOP)
-        roi = cv2.resize(frame_bgr[y0:], (160, int(160 * (h - y0) / w)))
+        if w <= 0 or h - y0 < 4:
+            return None
+        roi = cv2.resize(frame_bgr[y0:], (160, max(8, int(160 * (h - y0) / w))))
         rh, rw = roi.shape[:2]
         gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         thr, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -144,7 +146,7 @@ class LaneDetector:
         if area < rw * rh * 0.01 or area > rw * rh * 0.6:   # specks, or the whole floor
             return None
         vx, vy, x, y = (float(v) for v in cv2.fitLine(c, cv2.DIST_L2, 0, 0.01, 0.01).ravel())
-        if abs(vy) < 1e-3:
+        if not all(np.isfinite((vx, vy, x, y))) or abs(vy) < 1e-3:
             return None
         bottom_x = x + (rh - 1 - y) * vx / vy
         top_x = x + (0 - y) * vx / vy
@@ -328,20 +330,23 @@ class Perception:
 
     # ------------------------------------------------------------- queries
     def fresh_objects(self, max_age: float = 0.8) -> list[Detection]:
-        return self.objects if time.monotonic() - self.objects_t < max_age else []
+        objs, t = self.objects, self.objects_t
+        return objs if time.monotonic() - t < max_age else []
 
     def snapshot(self) -> dict:
+        # read each result once: the perception thread may set it to None between a check and a use
+        target, lane, motion = self.target, self.lane, self.motion[-1] if self.motion else None
         return {
             "objects": [d.to_dict() for d in self.fresh_objects()],
-            "target": self.target.to_dict() | {"box": self._norm_box(self.target)} if self.target else None,
-            "lane": self.lane.to_dict() if self.lane else None,
+            "target": target.to_dict() | {"box": self._norm_box(target)} if target else None,
+            "lane": lane.to_dict() if lane else None,
             "hz": self.hz,
             "detector": self.detector_ok,
             "detector_healthy": self.detector_healthy,
             "detector_source": self.detector_source,
             "thermal": self.thermal,
             "cpu_temp": self.cpu_temp,
-            "motion": round(self.motion[-1][1], 2) if self.motion else None,
+            "motion": round(motion[1], 2) if motion else None,
         }
 
     def _norm_box(self, t: Target) -> list[float]:

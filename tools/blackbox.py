@@ -45,6 +45,7 @@ STATE_URL = "http://127.0.0.1:{port}/api/state"
 KERNEL_PAT = re.compile(r"under-?voltage|voltage|brcmfmac|wlan0|i2c|oom|out of memory|throttl|thermal|"
                         r"reset|watchdog|hung task|blocked for more than|segfault|killed process", re.I)
 APP_PAT = re.compile(r"ERROR|CRITICAL|Traceback|Exception|Error:|WARNING|Hardware error|killed|Main process exited", re.I)
+KEEP_LOGS = 30          # newest log files kept; older ones are deleted at start (~45 MB/day each at 1 Hz)
 THROTTLE_BITS = {0: "UNDERVOLTAGE_NOW", 1: "FREQ_CAPPED_NOW", 2: "THROTTLED_NOW", 3: "TEMP_LIMIT_NOW",
                  16: "undervoltage_since_boot", 17: "freq_capped_since_boot", 18: "throttled_since_boot",
                  19: "temp_limit_since_boot"}
@@ -85,11 +86,17 @@ def pi_health() -> dict:
     m = re.search(r"=(\d+)", run(["vcgencmd", "measure_clock", "arm"]))
     out["arm_mhz"] = round(int(m.group(1)) / 1e6) if m else None
     la = read("/proc/loadavg").split()
-    out["load1"] = float(la[0]) if la else None
+    try:
+        out["load1"] = float(la[0]) if la else None
+    except ValueError:
+        out["load1"] = None
     mem = dict(re.findall(r"(\w+):\s+(\d+)", read("/proc/meminfo")))
     out["mem_avail_mb"] = int(mem["MemAvailable"]) // 1024 if "MemAvailable" in mem else None
     up = read("/proc/uptime").split()
-    out["uptime_s"] = round(float(up[0])) if up else None
+    try:
+        out["uptime_s"] = round(float(up[0])) if up else None
+    except ValueError:
+        out["uptime_s"] = None
     return out
 
 
@@ -97,9 +104,12 @@ def wifi() -> dict:
     out: dict = {}
     for line in read("/proc/net/wireless").splitlines()[2:]:
         f = line.split()
-        if f and f[0].startswith("wlan"):
-            out["wifi_link"] = float(f[2].rstrip("."))
-            out["wifi_dbm"] = float(f[3].rstrip("."))
+        if len(f) > 3 and f[0].startswith("wlan"):
+            try:
+                out["wifi_link"] = float(f[2].rstrip("."))
+                out["wifi_dbm"] = float(f[3].rstrip("."))
+            except ValueError:
+                pass
     link = run(["iw", "dev", "wlan0", "link"])
     out["wifi_connected"] = "Connected to" in link if link else None
     m = re.search(r"tx bitrate:\s*([\d.]+)", link)
@@ -112,7 +122,10 @@ def gateway_ip() -> str | None:
         f = line.split()
         if len(f) > 2 and f[1] == "00000000":
             h = f[2]
-            return ".".join(str(int(h[i:i + 2], 16)) for i in (6, 4, 2, 0))
+            try:
+                return ".".join(str(int(h[i:i + 2], 16)) for i in (6, 4, 2, 0))
+            except ValueError:
+                return None
     return None
 
 
@@ -138,33 +151,44 @@ def app_state(port: int) -> dict:
             st = json.loads(r.read().decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001
         return {"app_ok": False, "app_err": type(exc).__name__}
-    tel = st.get("telemetry", st) if isinstance(st, dict) else {}
-    power = tel.get("power") or {}
+    if not isinstance(st, dict):
+        return {"app_ok": False, "app_err": "bad state"}
+    tel = st.get("telemetry", st)
+    tel = tel if isinstance(tel, dict) else {}
+    power = tel.get("power") if isinstance(tel.get("power"), dict) else {}
+    iv = tel.get("intervention")
     return {"app_ok": True, "app_ms": round((time.monotonic() - t0) * 1000),
             "loop_hz": tel.get("loop_hz"), "mode": tel.get("mode"), "speed": tel.get("speed"),
             "steer": tel.get("steer"), "estop": tel.get("estop"), "batt_v": tel.get("battery"),
             "batt_measured": power.get("measured"), "batt_soc": tel.get("battery_soc"),
             "charging": power.get("charging"), "sonar_ok": tel.get("sonar_ok"), "speaking": st.get("speaking"),
-            "intervention": (tel.get("intervention") or {}).get("reason")}
+            "intervention": iv.get("reason") if isinstance(iv, dict) else None}
 
 
 # ------------------------------------------------------------------ recorder
 class Recorder:
-    def __init__(self, out_dir: Path, port: int, quiet: bool) -> None:
+    def __init__(self, out_dir: Path, port: int, quiet: bool, keep: int = KEEP_LOGS) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
+        prune(out_dir, keep - 1)                # leave room for the new file: the SD card must not fill up
         self.boot = boot_id()
         self.path = out_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-boot{self.boot}.jsonl"
         self.f = open(self.path, "a", encoding="utf-8")
         self.port, self.quiet = port, quiet
         self.lock = threading.Lock()
         self.gw = gateway_ip()
+        self.write_errors = 0
 
     def write(self, rec: dict) -> None:
-        line = json.dumps(rec, separators=(",", ":"))
+        line = json.dumps(rec, separators=(",", ":"), default=str)
         with self.lock:
-            self.f.write(line + "\n")
-            self.f.flush()
-            os.fsync(self.f.fileno())          # survives a power cut / reset right after this line
+            try:
+                self.f.write(line + "\n")
+                self.f.flush()
+                os.fsync(self.f.fileno())      # survives a power cut / reset right after this line
+            except (OSError, ValueError) as exc:   # disk full / SD error: keep running, try again next second
+                self.write_errors += 1
+                if self.write_errors in (1, 10, 100) or self.write_errors % 1000 == 0:
+                    print(f"blackbox: write failed ({self.write_errors}x): {exc}", file=sys.stderr, flush=True)
 
     def follow(self, kind: str, cmd: list[str], pattern: re.Pattern) -> None:
         """Copy interesting lines from a journal stream (kernel or PiCar OS) into the log."""
@@ -188,12 +212,15 @@ class Recorder:
         while True:
             t0 = time.monotonic()
             rec = {"t": round(time.time(), 2), "boot": self.boot, "kind": "s"}
-            rec.update(pi_health())
-            rec.update(service())
-            rec.update(app_state(self.port))
+            probes = [pi_health, service, lambda: app_state(self.port)]
             if n % 3 == 0:
-                rec.update(wifi())
-                rec["gw_ms"] = ping(self.gw)
+                probes += [wifi, lambda: {"gw_ms": ping(self.gw)}]
+            for probe in probes:
+                try:
+                    rec.update(probe())
+                except Exception as exc:  # noqa: BLE001 - one odd probe must not stop the recorder
+                    rec.setdefault("probe_errors", []).append(f"{getattr(probe, '__name__', 'probe')}: "
+                                                              f"{type(exc).__name__}")
             self.write(rec)
             if not self.quiet and n % 5 == 0:
                 print(fmt(rec), flush=True)
@@ -209,16 +236,37 @@ def fmt(r: dict) -> str:
             f"svc {r.get('svc')} restarts {r.get('svc_restarts')}")
 
 
+def prune(out_dir: Path, keep: int) -> list[Path]:
+    """Delete all but the `keep` newest *.jsonl logs (names start with a timestamp). Returns the removed."""
+    files = sorted(out_dir.glob("*.jsonl"))
+    old = files[:-keep] if keep > 0 else files
+    removed = []
+    for f in old:
+        try:
+            f.unlink()
+            removed.append(f)
+        except OSError:
+            pass
+    return removed
+
+
 # ------------------------------------------------------------------ analyzer
 def load(files: list[Path]) -> list[dict]:
     recs = []
     for f in files:
-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
             try:
-                recs.append(json.loads(line))
+                r = json.loads(line)
             except ValueError:
                 continue                        # a torn last line from a power cut
-    return sorted(recs, key=lambda r: r.get("t", 0))
+            # a torn line can still parse (e.g. just a number); keep only well-formed records
+            if isinstance(r, dict) and isinstance(r.get("t"), (int, float)) and not isinstance(r["t"], bool):
+                recs.append(r)
+    return sorted(recs, key=lambda r: r["t"])
 
 
 def analyze(recs: list[dict], window_s: float = 60.0) -> dict:
@@ -228,7 +276,7 @@ def analyze(recs: list[dict], window_s: float = 60.0) -> dict:
         return {"verdict": "not enough data", "evidence": ["record at least a few seconds first"]}
     failure, kind = None, None
     for prev, cur in zip(samples, samples[1:]):
-        if cur["boot"] != prev["boot"]:
+        if cur.get("boot") != prev.get("boot"):
             failure, kind = prev, "reboot"
             break
         if cur["t"] - prev["t"] > 10:
@@ -245,13 +293,14 @@ def analyze(recs: list[dict], window_s: float = 60.0) -> dict:
         failure, kind = last, "none"
     t_fail = failure["t"]
     before = [r for r in samples if t_fail - window_s <= r["t"] <= t_fail]
-    lines = [r for r in recs if r.get("kind") in ("kernel", "app") and t_fail - window_s <= r["t"] <= t_fail + 15]
+    lines = [r for r in recs if r.get("kind") in ("kernel", "app") and isinstance(r.get("line"), str)
+             and t_fail - window_s <= r["t"] <= t_fail + 15]
 
     def vals(key):
         return [r[key] for r in before if isinstance(r.get(key), (int, float))]
 
     temps, five, batt = vals("temp_c"), vals("pi_5v"), vals("batt_measured") or vals("batt_v")
-    flags = set(f for r in before for f in (r.get("throttle_flags") or []))
+    flags = set(str(f) for r in before for f in (r.get("throttle_flags") or []))
     hz = vals("loop_hz")
     dbm = vals("wifi_dbm")
     ev: list[str] = []
@@ -296,7 +345,7 @@ def analyze(recs: list[dict], window_s: float = 60.0) -> dict:
                         "See the app log lines below for the error.")
     elif kind == "app_down":
         svc_after = next((r for r in samples if r["t"] > t_fail), {})
-        if svc_after.get("svc", "").startswith("active") and svc_after.get("svc_pid") == failure.get("svc_pid"):
+        if str(svc_after.get("svc") or "").startswith("active") and svc_after.get("svc_pid") == failure.get("svc_pid"):
             verdicts.append("PiCar OS HUNG: the process is still running but stopped answering (a stuck I2C bus or "
                             "a deadlock). Check the kernel log for i2c errors below.")
         else:

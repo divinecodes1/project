@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -62,10 +63,14 @@ def parse_label_line(line: str) -> tuple[int, float, float, float, float]:
     f = line.split()
     if len(f) != 5:
         raise ValueError(f"expected 5 fields, got {len(f)}")
-    c = float(f[0])
+    vals = [float(v) for v in f]
+    if not all(math.isfinite(v) for v in vals):
+        # "nan"/"inf" parse as floats and slip past every range check (all comparisons are False)
+        raise ValueError("non-finite value")
+    c = vals[0]
     if c != int(c):
         raise ValueError(f"class id {f[0]} is not an integer")
-    return int(c), float(f[1]), float(f[2]), float(f[3]), float(f[4])
+    return int(c), vals[1], vals[2], vals[3], vals[4]
 
 
 def yolo_to_xyxy(cx: float, cy: float, w: float, h: float) -> Box:
@@ -80,6 +85,9 @@ def read_labels(path: Path) -> list[tuple[int, Box]]:
     for line in path.read_text().splitlines():
         if line.strip():
             c, cx, cy, w, h = parse_label_line(line)
+            if not 0 <= c < len(CLASSES):
+                # a negative id would silently index CLASSES from the end and skew every metric
+                raise ValueError(f"{path}: class id {c} out of range 0..{len(CLASSES) - 1}")
             out.append((c, yolo_to_xyxy(cx, cy, w, h)))
     return out
 
@@ -137,17 +145,33 @@ def write_predictions(path: Path, preds: dict[str, list[RawDetection]]) -> None:
 
 
 def read_predictions(path: Path) -> dict[str, list[RawDetection]]:
-    """Reads our JSONL and also the recorder's detections.jsonl (same 'image'/'detections' keys)."""
+    """Reads our JSONL and also the recorder's detections.jsonl (same 'image'/'detections' keys).
+
+    The on-car log can end in a line torn by a power cut: an unparsable line is skipped with a
+    warning on stderr instead of aborting the whole evaluation. Detections with a non-finite
+    score or box are dropped (NaN would sort and compare arbitrarily in the matcher)."""
     out: dict[str, list[RawDetection]] = {}
+    bad = 0
     for line in Path(path).read_text().splitlines():
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or "image" not in row:
+                raise ValueError("not a prediction row")
+        except ValueError:
+            bad += 1
+            continue
         if row.get("inference") is False:
             continue                     # recorder frame without a new IMX500 result: not evaluable
-        dets = [RawDetection(d["label"], float(d["score"]), tuple(float(v) for v in d["box"]))  # type: ignore[arg-type]
-                for d in row.get("detections", [])]
+        dets = []
+        for d in row.get("detections", []):
+            score, box = float(d["score"]), tuple(float(v) for v in d["box"])
+            if math.isfinite(score) and len(box) == 4 and all(math.isfinite(v) for v in box):
+                dets.append(RawDetection(d["label"], score, box))  # type: ignore[arg-type]
         out.setdefault(image_key(row["image"]), []).extend(dets)
+    if bad:
+        print(f"warning: {path}: skipped {bad} unreadable line(s)", file=sys.stderr)
     return out
 
 

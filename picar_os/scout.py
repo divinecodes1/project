@@ -50,13 +50,20 @@ class Scout:
         with self._lock:
             if self.state == "exploring":
                 return "I'm already exploring."
-            minutes = max(0.5, min(30.0, float(minutes or self.store.s.scout_minutes)))
+            try:
+                minutes = float(minutes or self.store.s.scout_minutes)
+            except (TypeError, ValueError):
+                minutes = float(self.store.s.scout_minutes)
+            if minutes != minutes:                # NaN
+                minutes = float(self.store.s.scout_minutes)
+            minutes = max(0.5, min(30.0, minutes))
             self.brain.set_mode("avoid")          # raises RuntimeError if E-stop/battery forbid autopilot
             self.state, self.observations, self.report, self._seen = "exploring", [], "", set()
             self.started = time.monotonic()
             self.until = self.started + minutes * 60
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name="scout", daemon=True)
+            self._stop.set()                      # an earlier run's thread may still be winding down
+            self._stop = threading.Event()        # one token per run, so it can't be revived by clear()
+            self._thread = threading.Thread(target=self._run, args=(self._stop,), name="scout", daemon=True)
             self._thread.start()
         self.brain.event(f"Scout mission started: exploring for {minutes:g} minutes.", say=True, urgent=True)
         return f"Scout mission started for {minutes:g} minutes."
@@ -67,16 +74,17 @@ class Scout:
             self._finish(reason)
 
     # ------------------------------------------------------------- loop
-    def _run(self) -> None:
-        interval = self.store.s.scout_interval
+    def _run(self, run: threading.Event | None = None) -> None:
+        run = run or self._stop
+        interval = max(1.0, float(self.store.s.scout_interval or 0))
         next_look = time.monotonic() + 3.0
-        while not self._stop.is_set():
+        while not run.is_set():
             now = time.monotonic()
             if self.brain.mode.name != "avoid":
-                self._finish("interrupted")
+                self._finish("interrupted", run)
                 return
             if now >= self.until:
-                self._finish("time up")
+                self._finish("time up", run)
                 return
             if now >= next_look:
                 next_look = now + interval
@@ -117,12 +125,12 @@ class Scout:
         self.observations.append(obs)         # list.append is atomic; readers snapshot with list()/slices
         return obs
 
-    def _finish(self, reason: str) -> None:
+    def _finish(self, reason: str, run: threading.Event | None = None) -> None:
         # Held for the whole report so it is produced exactly once, and a concurrent stop() only
         # returns once the report exists.
         with self._lock:
-            if self.state != "exploring":
-                return
+            if self.state != "exploring" or (run is not None and run is not self._stop):
+                return                            # already finished, or a stale thread from an earlier run
             self.state = "done"
             try:
                 if self.brain.mode.name == "avoid":

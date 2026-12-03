@@ -175,11 +175,15 @@ class Speech:
                                  capture_output=True, timeout=20).stdout
             self.engine = "espeak"
         if wav:
-            self._proc = subprocess.Popen(["aplay", "-q"], stdin=subprocess.PIPE)
+            proc = self._proc = subprocess.Popen(["aplay", "-q"], stdin=subprocess.PIPE)
             try:
-                self._proc.communicate(wav, timeout=60)
+                proc.communicate(wav, timeout=60)
             except (subprocess.TimeoutExpired, BrokenPipeError):
-                self._proc.kill()
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)       # reap it: no zombie aplay holding the sound card
+                except subprocess.TimeoutExpired:
+                    pass
             finally:
                 self._proc = None
 

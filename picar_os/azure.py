@@ -36,8 +36,15 @@ VOICES = ["en-US-GuyNeural", "en-US-JennyNeural", "en-US-AriaNeural", "en-US-Dav
           "en-IN-PrabhatNeural", "en-IN-NeerjaNeural"]
 
 
+RETRY_STATUS = (429, 500, 502, 503, 504)   # transient: retried once after a short wait
+MAX_RETRY_WAIT_S = 3.0
+
+
 class AzureError(RuntimeError):
-    pass
+    def __init__(self, msg: str, status: int | None = None, retry_after: float | None = None) -> None:
+        super().__init__(msg)
+        self.status = status
+        self.retry_after = retry_after
 
 
 def _check(resp: requests.Response, service: str) -> None:
@@ -50,10 +57,17 @@ def _check(resp: requests.Response, service: str) -> None:
     detail = ""
     try:
         body = resp.json()
-        detail = (body.get("error") or {}).get("message", "") if isinstance(body.get("error"), dict) else str(body)[:160]
+        err = body.get("error") if isinstance(body, dict) else None
+        detail = str(err.get("message", "")) if isinstance(err, dict) else str(body)[:160]
     except ValueError:
         detail = resp.text[:160]
-    raise AzureError(f"{service}: HTTP {resp.status_code} {hint} {detail}".strip())
+    retry_after = None
+    try:
+        retry_after = float((getattr(resp, "headers", None) or {}).get("retry-after", ""))
+    except (TypeError, ValueError):
+        pass
+    raise AzureError(f"{service}: HTTP {resp.status_code} {hint} {detail[:200]}".strip(),
+                     resp.status_code, retry_after)
 
 
 def resample_to_16k(pcm: bytes, rate: int) -> bytes:
@@ -90,6 +104,7 @@ class AzureServices:
         self._tts_cache: dict[tuple[str, str], bytes] = {}
         self._vision_t = 0.0
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()   # TTS cache: speech thread and API threads
 
     # ------------------------------------------------------------- config
     @property
@@ -121,17 +136,33 @@ class AzureServices:
         h["calls"] += 1
 
     def _call(self, service: str, fn):
-        try:
-            out = fn()
-            self._record(service, True)
-            return out
-        except AzureError as exc:
-            self._record(service, False, str(exc))
-            raise
-        except requests.RequestException as exc:
-            msg = f"{service}: network error ({exc.__class__.__name__}) - is the Pi online?"
-            self._record(service, False, msg)
-            raise AzureError(msg) from exc
+        for attempt in (1, 2):
+            try:
+                out = fn()
+                self._record(service, True)
+                return out
+            except AzureError as exc:
+                if attempt == 1 and exc.status in RETRY_STATUS:
+                    ra = exc.retry_after
+                    time.sleep(max(0.0, min(MAX_RETRY_WAIT_S, ra)) if ra is not None and ra == ra else 1.0)
+                    continue
+                self._record(service, False, str(exc))
+                raise
+            except requests.ConnectionError as exc:
+                if attempt == 1 and not isinstance(exc, requests.Timeout):
+                    time.sleep(0.5)        # dropped connection (Wi-Fi roam, stale keep-alive): try once more
+                    continue
+                msg = f"{service}: network error ({exc.__class__.__name__}) - is the Pi online?"
+                self._record(service, False, msg)
+                raise AzureError(msg) from exc
+            except requests.RequestException as exc:
+                msg = f"{service}: network error ({exc.__class__.__name__}) - is the Pi online?"
+                self._record(service, False, msg)
+                raise AzureError(msg) from exc
+            except ValueError as exc:      # 200 with a body that isn't JSON
+                msg = f"{service}: unreadable response from Azure"
+                self._record(service, False, msg)
+                raise AzureError(msg) from exc
 
     # ------------------------------------------------------------- speech
     def tts(self, text: str, voice: str | None = None) -> bytes:
@@ -140,10 +171,12 @@ class AzureServices:
             raise AzureError("speech: set the Azure region and AI services key first")
         voice = voice or self.store.s.azure_voice
         key = (voice, text)
-        if key in self._tts_cache:
-            return self._tts_cache[key]
+        with self._cache_lock:
+            cached = self._tts_cache.get(key)
+        if cached is not None:
+            return cached
         lang = "-".join(voice.split("-")[:2])
-        ssml = (f"<speak version='1.0' xml:lang='{lang}'><voice name='{escape(voice, quote=True)}'>"
+        ssml = (f"<speak version='1.0' xml:lang='{escape(lang, quote=True)}'><voice name='{escape(voice, quote=True)}'>"
                 f"{escape(text)}</voice></speak>")
 
         def go():
@@ -157,9 +190,10 @@ class AzureServices:
             return r.content
         wav = self._call("speech", go)
         if len(text) < 120:
-            if len(self._tts_cache) > 60:
-                self._tts_cache.pop(next(iter(self._tts_cache)))
-            self._tts_cache[key] = wav
+            with self._cache_lock:
+                if len(self._tts_cache) > 60:
+                    self._tts_cache.pop(next(iter(self._tts_cache)))
+                self._tts_cache[key] = wav
         return wav
 
     def stt(self, pcm: bytes, rate: int, language: str = "en-US") -> str:
@@ -268,14 +302,19 @@ class AzureServices:
             return r.json()
         data = self._call("maps", go)
         out = []
-        for f in data.get("features", []):
-            lon, lat = f["geometry"]["coordinates"][:2]
-            # prefer the "Route" geocode point (e.g. a park entrance) when given
-            for gp in f.get("properties", {}).get("geocodePoints", []):
-                if "Route" in gp.get("usageTypes", []):
-                    lon, lat = gp["geometry"]["coordinates"][:2]
-                    break
-            props = f.get("properties", {})
+        for f in (data.get("features") or []) if isinstance(data, dict) else []:
+            try:
+                lon, lat = (float(v) for v in f["geometry"]["coordinates"][:2])
+                # prefer the "Route" geocode point (e.g. a park entrance) when given
+                for gp in f.get("properties", {}).get("geocodePoints", []):
+                    if "Route" in gp.get("usageTypes", []):
+                        lon, lat = (float(v) for v in gp["geometry"]["coordinates"][:2])
+                        break
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue                   # one malformed result must not hide the others
+            if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            props = f.get("properties") or {}
             addr = (props.get("address") or {}).get("formattedAddress") or query
             item = {"name": addr.split(",")[0], "address": addr, "lat": lat, "lon": lon,
                     "type": props.get("type"), "confidence": props.get("confidence")}
@@ -308,12 +347,25 @@ class AzureServices:
 
     @staticmethod
     def parse_route(data: dict) -> dict:
-        for f in data.get("features", []):
-            props = f.get("properties", {})
-            geom = f.get("geometry", {})
+        for f in (data.get("features") or []) if isinstance(data, dict) else []:
+            if not isinstance(f, dict):
+                continue
+            props = f.get("properties") or {}
+            geom = f.get("geometry") or {}
             if props.get("type") == "RoutePath" and geom.get("type") in ("MultiLineString", "LineString"):
-                lines = geom["coordinates"] if geom["type"] == "MultiLineString" else [geom["coordinates"]]
-                pts = [[c[1], c[0]] for line in lines for c in line if len(c) >= 2]
+                lines = geom.get("coordinates") or []
+                lines = lines if geom["type"] == "MultiLineString" else [lines]
+                pts = []
+                for line in lines:
+                    for c in line if isinstance(line, list) else []:
+                        try:
+                            lat, lon = float(c[1]), float(c[0])
+                        except (TypeError, ValueError, IndexError, KeyError):
+                            continue
+                        if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+                            pts.append([lat, lon])
+                if not pts:
+                    continue
                 return {"points": pts, "distance_m": props.get("distanceInMeters"),
                         "duration_s": props.get("durationInSeconds")}
         raise AzureError("maps: no walking route found between these points")

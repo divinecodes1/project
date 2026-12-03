@@ -107,7 +107,9 @@ ACTION_SCHEMA = {
 
 
 class VLAError(RuntimeError):
-    pass
+    def __init__(self, msg: str, retry_after: float | None = None) -> None:
+        super().__init__(msg)
+        self.retry_after = retry_after          # seconds the service asked us to wait (HTTP 429)
 
 
 def _clamp(v, lo: float, hi: float, default: float = 0.0) -> float:
@@ -139,6 +141,7 @@ class ActionChunk:
 
 def parse_chunk(text: str, max_speed: float) -> ActionChunk:
     """Validate and clamp a model reply. Raises VLAError if it isn't usable JSON."""
+    max_speed = _clamp(max_speed, 0.0, 100.0, 0.0)  # a bad setting must never widen the speed range
     text = (text or "").strip()
     m = re.search(r"\{.*\}", text, re.S)          # tolerate code fences or stray words
     if not m:
@@ -229,11 +232,20 @@ class AzureVLA:
             hint = {401: "key rejected", 404: "deployment not found", 429: "rate limit - slow down"}.get(r.status_code, "")
             if r.status_code == 400 and "content_filter" in r.text:
                 hint = "prompt blocked by the Azure content filter"
-            raise VLAError(f"Azure OpenAI HTTP {r.status_code} {hint}".strip())
-        choice = r.json()["choices"][0]
-        if choice.get("finish_reason") == "content_filter":
-            raise VLAError("the request was blocked by the content filter")
-        return choice["message"].get("content") or ""
+            retry_after = None
+            if r.status_code == 429:
+                try:
+                    retry_after = float((getattr(r, "headers", None) or {}).get("retry-after", ""))
+                except (TypeError, ValueError):
+                    retry_after = None
+            raise VLAError(f"Azure OpenAI HTTP {r.status_code} {hint}".strip(), retry_after)
+        try:
+            choice = r.json()["choices"][0]
+            if choice.get("finish_reason") == "content_filter":
+                raise VLAError("the request was blocked by the content filter")
+            return str(choice["message"].get("content") or "")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise VLAError("Azure OpenAI returned an unreadable response") from exc
 
 
 class ClaudeVLA:
@@ -288,7 +300,7 @@ class ClaudeVLA:
         except anthropic.AuthenticationError as exc:
             raise VLAError("Anthropic API key rejected") from exc
         except anthropic.RateLimitError as exc:
-            raise VLAError("Claude rate limit - slow down") from exc
+            raise VLAError("Claude rate limit - slow down", 2.0) from exc
         except anthropic.APIStatusError as exc:
             raise VLAError(f"Claude API error {exc.status_code}") from exc
         except anthropic.APIConnectionError as exc:
@@ -357,6 +369,7 @@ class VLAPilot:
         if self.state == "running":               # a new goal replaces the current one
             self.stop("new instruction")
         with self._lock:
+            self._stop.set()                      # a racing start(): the previous run must end, not drive on
             self.brain.set_mode("vla")            # raises if battery forbids autopilot
             minutes = _clamp(minutes if minutes is not None else self.store.s.vla_minutes, 0.5, 15, 3)
             self.instruction, self.result, self.backend_name = instruction, "", be.name
@@ -377,6 +390,17 @@ class VLAPilot:
 
     # ------------------------------------------------------------- loop
     def _run(self, be, run: threading.Event) -> None:
+        try:
+            self._loop(be, run)
+        except Exception as exc:  # noqa: BLE001 - never leave a dead pilot reporting "running"
+            log.exception("VLA pilot crashed")
+            try:
+                self.mode.load(ActionChunk("stopped", []), time.monotonic())   # nothing left to execute
+            except Exception:  # noqa: BLE001
+                pass
+            self._finish("failed", f"internal error ({exc.__class__.__name__})", run)
+
+    def _loop(self, be, run: threading.Event) -> None:
         mode = self.mode
         errors, n = 0, 0
         while not run.is_set():
@@ -406,7 +430,8 @@ class VLAPilot:
                 if errors >= MAX_ERRORS:
                     self._finish("failed", f"the model is unavailable ({exc})", run)
                     return
-                run.wait(1.0)
+                ra = getattr(exc, "retry_after", None)
+                run.wait(max(1.0, min(5.0, ra)) if isinstance(ra, (int, float)) and ra == ra else 1.0)
                 continue
             dt = time.monotonic() - t0
             self.latency = 0.7 * self.latency + 0.3 * dt

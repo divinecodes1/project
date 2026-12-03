@@ -67,10 +67,16 @@ def load_recording(session_dir: str | Path) -> Recording:
     for line in (d / "frames.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+            t = float(r["t_mono"])
+        except (ValueError, KeyError, TypeError):
+            continue                      # a line torn by a power cut on the car: skip, don't abort
+        if not math.isfinite(t):
+            continue
         dets = [RawDetection(x["label"], float(x["score"]), tuple(float(v) for v in x["box"]))  # type: ignore[arg-type]
                 for x in r.get("detections", [])]
-        frames.append((float(r["t_mono"]), dets))
+        frames.append((t, dets))
     frames.sort(key=lambda f: f[0])
     gt = json.loads((d / "ground_truth.json").read_text(encoding="utf-8"))
     truth = [{"label": e["label"], "t_start": float(e["t_start"]), "t_end": float(e["t_end"]),

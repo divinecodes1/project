@@ -75,6 +75,7 @@ class Recorder:
         self.a, self.folder = a, folder
         self.imx = None
         self.labels: list[str] = []
+        self.intr = None
         if a.rpk:
             from picamera2.devices import IMX500
             from picamera2.devices.imx500 import NetworkIntrinsics
@@ -85,6 +86,7 @@ class Recorder:
             intr.bbox_normalization = a.bbox_normalization
             intr.bbox_order = a.bbox_order
             intr.update_with_defaults()
+            self.intr = intr      # IMX500.network_intrinsics is read-only and may be None: keep our own
             self.labels = [ln.strip() for ln in Path(a.labels).read_text().splitlines() if ln.strip()]
             index = self.imx.camera_num
         else:
@@ -126,10 +128,10 @@ class Recorder:
         if out is not None:
             self._inf_t.append(t)
             boxes, scores, classes = out[0][0], out[1][0], out[2][0]
-            intr = self.imx.network_intrinsics
-            if intr.bbox_normalization:
+            intr = self.intr or self.imx.network_intrinsics
+            if intr is not None and intr.bbox_normalization:
                 boxes = boxes / self.imx.get_input_size()[1]
-            if intr.bbox_order == "xy":
+            if intr is not None and intr.bbox_order == "xy":
                 boxes = boxes[:, [1, 0, 3, 2]]
             w, h = self.size
             for box, s, c in zip(boxes, np.asarray(scores), np.asarray(classes)):
@@ -142,6 +144,7 @@ class Recorder:
         self.det_log.write(json.dumps({"session_id": self.a.session, "frame": self.n, "t_mono": round(t, 4),
                                        "image": f"{self.a.session}/{path.name}", "inference": out is not None,
                                        "detections": dets}) + "\n")
+        self.det_log.flush()              # a power cut / Ctrl-C loses at most this line
 
     def inference_hz(self) -> float | None:
         """Rate of new IMX500 results seen while capturing (a lower bound in burst gaps)."""

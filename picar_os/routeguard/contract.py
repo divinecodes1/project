@@ -207,7 +207,9 @@ class ResponseValidator:
                 action=str(raw["action"]), confidence=float(raw["confidence"]),
                 reason_code=str(raw.get("reason_code", "")), evidence=[str(e) for e in raw.get("evidence", [])],
                 model_version=str(raw.get("model_version", "")), server_time=float(raw.get("server_time", 0.0)))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):   # OverflowError: int(Infinity) epoch
+            return None, "malformed"
+        if not isinstance(raw.get("evidence", []), list):
             return None, "malformed"
         if not math.isfinite(resp.confidence) or not 0.0 <= resp.confidence <= 1.0:
             return None, "malformed"

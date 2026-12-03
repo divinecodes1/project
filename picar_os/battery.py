@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import os
 import statistics
 import threading
 import time
@@ -127,7 +128,12 @@ class BatteryMonitor:
 
     def stop(self) -> None:
         self._running = False
-        self._save_history()
+        # the sampling thread mutates history under the lock; don't hang shutdown if it is stuck
+        if self.lock.acquire(timeout=2.0):
+            try:
+                self._save_history()
+            finally:
+                self.lock.release()
 
     def _run(self) -> None:
         while self._running:
@@ -476,13 +482,19 @@ class BatteryMonitor:
     def _load_history(self) -> None:
         if not self.history_path:
             return
+        # A power cut can leave this file truncated or full of garbage: never let that stop start-up.
         try:
-            data = json.loads(self.history_path.read_text())
-            self.history = [h for h in data.get("history", []) if h["t"] > time.time() - 24 * 3600]
-            self.sessions = int(data.get("sessions", 0))
-            self.charge_offset = float(data.get("charge_offset", CHARGE_IR_OFFSET))
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
-            pass
+            data = json.loads(self.history_path.read_text(encoding="utf-8"))
+            history = [h for h in data.get("history", []) if h["t"] > time.time() - 24 * 3600]
+            sessions = max(0, int(data.get("sessions", 0)))
+            offset = float(data.get("charge_offset", CHARGE_IR_OFFSET))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if not isinstance(exc, FileNotFoundError):
+                log.warning("ignoring unreadable battery history %s: %s", self.history_path, exc)
+            return
+        self.history, self.sessions = history, sessions
+        # same bounds as the learning in _detect_charging; a bad value would skew every SoC
+        self.charge_offset = min(0.2, max(0.03, offset)) if offset == offset else CHARGE_IR_OFFSET
 
     def _save_history(self) -> None:
         if not self.history_path:
@@ -491,8 +503,11 @@ class BatteryMonitor:
         try:
             self.history_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.history_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"history": self.history, "sessions": self.sessions,
-                                       "charge_offset": self.charge_offset}))
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"history": self.history, "sessions": self.sessions,
+                           "charge_offset": self.charge_offset}, f)
+                f.flush()
+                os.fsync(f.fileno())               # data on disk before the rename: power-cut safe
             tmp.replace(self.history_path)
         except OSError as exc:
             log.warning("could not save battery history: %s", exc)

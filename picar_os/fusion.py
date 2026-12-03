@@ -70,8 +70,8 @@ class PoseEKF:
 
     # ------------------------------------------------------------- predict
     def predict(self, speed_pct: float, steer_deg: float, dt: float) -> None:
-        if dt <= 0:
-            return
+        if not (dt > 0 and math.isfinite(dt) and math.isfinite(speed_pct) and math.isfinite(steer_deg)):
+            return                                 # one NaN would poison the state for good
         with self.lock:
             px, py, th, v = self.x
             # no speed_scale setting exists today; honour one if it is ever added
@@ -105,7 +105,11 @@ class PoseEKF:
 
     def update_gps(self, lat: float, lon: float, accuracy: float | None, now: float | None = None) -> bool:
         """Returns False if the fix was rejected as an outlier."""
-        acc = max(1.5, float(accuracy or 5.0))
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+            self.updates["rejected"] += 1
+            return False
+        acc = float(accuracy or 5.0)
+        acc = max(1.5, acc if math.isfinite(acc) else 5.0)
         now = time.monotonic() if now is None else now
         with self.lock:
             if self.frame is None or (self.last_gps_t is not None and now - self.last_gps_t > 120):
@@ -143,6 +147,8 @@ class PoseEKF:
         return self.update_gps(lat, lon, accuracy, now)
 
     def update_heading(self, heading_deg: float, sigma_deg: float, kind: str = "compass") -> None:
+        if not (math.isfinite(heading_deg) and math.isfinite(sigma_deg) and sigma_deg > 0):
+            return
         z = math.radians(heading_deg)
         with self.lock:
             if not self.heading_known:

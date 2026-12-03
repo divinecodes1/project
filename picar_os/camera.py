@@ -38,6 +38,9 @@ AI_MODEL = "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x
 AI_LABELS = Path(__file__).resolve().parent.parent / "models" / "coco_labels_90.txt"
 REAR_SENSOR = "ov5647"
 IDLE_STOP_S = 5.0          # on-demand camera: stop streaming this long after the last viewer
+FRAME_STALE_S = 2.0        # a streaming camera's newest frame older than this is not handed out
+MAX_CAPTURE_FAILS = 6      # consecutive capture errors (~3 s) before the camera is closed and reopened
+REOPEN_S = 10.0            # wait between attempts to (re)open a missing or lost camera
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -122,6 +125,7 @@ class Camera:
         self._jpeg = _placeholder("Starting camera...", self.size)
         self._frame: np.ndarray | None = None
         self._frame_seq = 0
+        self._frame_t = 0.0                   # monotonic time of the newest captured frame (0 = none yet)
         self._seq = 0
         self._cond = threading.Condition()
         self._running = False
@@ -161,11 +165,19 @@ class Camera:
         self._running = False
         if self._thread:
             self._thread.join(timeout=2)
-        if self._picam is not None:
+        self._close()
+
+    def _close(self) -> None:
+        """Release the camera (stop and close are attempted separately, so a failing stop still closes)."""
+        cam, self._picam = self._picam, None
+        self._streaming = False
+        self.fps_measured = 0.0
+        if cam is None:
+            return
+        for fn in (cam.stop, cam.close):
             try:
-                self._picam.stop()
-                self._picam.close()
-            except Exception:  # noqa: BLE001
+                fn()
+            except Exception:  # noqa: BLE001 - the device may already be gone
                 pass
 
     def _open(self) -> None:
@@ -180,12 +192,19 @@ class Camera:
         if self.ai_model:
             self._open_ai(index)
         cam = Picamera2(index)
-        config = cam.create_video_configuration(
-            main={"size": self.size, "format": "RGB888"},  # numpy array in BGR order
-            transform=Transform(hflip=int(self.hflip), vflip=int(self.vflip)),
-            controls={"FrameRate": self.fps},
-        )
-        cam.configure(config)
+        try:
+            config = cam.create_video_configuration(
+                main={"size": self.size, "format": "RGB888"},  # numpy array in BGR order
+                transform=Transform(hflip=int(self.hflip), vflip=int(self.vflip)),
+                controls={"FrameRate": self.fps},
+            )
+            cam.configure(config)
+        except Exception:
+            try:
+                cam.close()                   # don't leak the device: the next open would find it busy
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         self._picam = cam
         if not self.on_demand:
             self._start_stream()
@@ -311,21 +330,36 @@ class Camera:
             log.warning("%s camera: could not set white balance: %s", self.name, exc)
             self._wb_applied = gains
 
+    def _try_open(self) -> bool:
+        try:
+            self._open()
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+            self._close()
+            log.warning("%s camera unavailable: %s", self.name, exc)
+            return False
+        self.available, self.error = True, None
+        return True
+
     def _run(self) -> None:
         if not self.simulate:
-            try:
-                self._open()
-                self.available = True
-            except Exception as exc:  # noqa: BLE001
-                self.error = str(exc)
-                log.warning("%s camera unavailable: %s", self.name, exc)
+            self._try_open()
+        what = "camera" if self.name == "front" else f"{self.name} camera"
         if not self.available:
-            what = "camera" if self.name == "front" else f"{self.name} camera"
             self._publish_jpeg(_placeholder(f"Simulation - no {what}" if self.simulate else f"No {what}", self.size))
 
         frames, t0 = 0, time.monotonic()
+        fails, retry_t = 0, time.monotonic() + REOPEN_S
         while self._running:
             if not self.available:
+                # a camera that was missing at boot or lost while driving (loose ribbon cable,
+                # libcamera error) is reopened periodically instead of staying dark until a restart
+                if not self.simulate and time.monotonic() >= retry_t:
+                    retry_t = time.monotonic() + REOPEN_S
+                    if self._try_open():
+                        log.info("%s camera reconnected", self.name)
+                        fails = 0
+                        continue
                 time.sleep(0.5)
                 continue
             try:
@@ -336,12 +370,24 @@ class Camera:
                 self._start_stream()
                 self._apply_wb()
                 frame = self._capture()
+                if frame is None:
+                    raise RuntimeError("camera returned no frame")
             except Exception as exc:  # noqa: BLE001
                 self.error = str(exc)
-                log.error("%s capture failed: %s", self.name, exc)
-                time.sleep(0.5)
+                fails += 1
+                log.error("%s capture failed (%d): %s", self.name, fails, exc)
+                if fails >= MAX_CAPTURE_FAILS:
+                    log.error("%s camera lost; closing it and retrying every %.0f s", self.name, REOPEN_S)
+                    self.available = False
+                    self._close()
+                    self._publish_jpeg(_placeholder(f"{what.capitalize()} lost - reconnecting", self.size))
+                    fails, retry_t = 0, time.monotonic() + REOPEN_S
+                else:
+                    time.sleep(0.5)
                 continue
+            fails = 0
             self._frame = frame
+            self._frame_t = time.monotonic()
             self._frame_seq += 1
             if self.viewers > 0:          # JPEG encoding is the costly part - only when watched
                 ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
@@ -377,19 +423,38 @@ class Camera:
     def latest_jpeg(self) -> bytes:
         if self.viewers == 0:
             self._demand()
-            if self._frame is not None:                # nobody streaming: encode on demand
-                ok, buf = cv2.imencode(".jpg", self._frame, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            frame = self._frame
+            if frame is not None and not self._stale():   # nobody streaming: encode on demand
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
                 if ok:
                     return buf.tobytes()
         return self._jpeg
 
+    def frame_age(self) -> float | None:
+        """Seconds since the newest captured frame, or None if none was captured yet."""
+        return time.monotonic() - self._frame_t if self._frame_t else None
+
+    def _stale(self) -> bool:
+        """True when a camera that should be delivering frames has not done so for FRAME_STALE_S
+        (capture errors, camera lost): its last frame must not be shown to the AI as "now"."""
+        if not self._frame_t:
+            return False                      # no live capture yet (simulation / frame set directly)
+        if not self.available:
+            return True
+        return time.monotonic() - self._frame_t > FRAME_STALE_S
+
     def snapshot(self) -> np.ndarray | None:
-        """Newest raw frame (BGR), or None without a camera."""
+        """Newest raw frame (BGR), or None without a camera or when the newest frame is stale."""
         self._demand()
-        return None if self._frame is None else self._frame.copy()
+        frame = self._frame
+        if frame is None or self._stale():
+            return None
+        return frame.copy()
 
     def status(self) -> dict:
+        age = self.frame_age()
         return {"available": self.available, "fps": self.fps_measured, "error": self.error,
+                "frame_age": round(age, 2) if age is not None else None, "stale": self._stale(),
                 "ai": {"model": Path(self.ai_model).stem if self.ai_model else None, "ok": self.ai_ok,
                        "hz": self.ai_hz, "error": self.ai_error, "top": self.ai_top,
                        "source": self.ai_source, "kind": self.ai_kind, "version": self.detector_version,
@@ -405,7 +470,9 @@ class Camera:
         if frame is None:
             return None
         h, w = frame.shape[:2]
-        small = cv2.resize(frame, (width, int(h * width / w)))
+        if w <= 0 or h <= 0 or width <= 0:
+            return None
+        small = cv2.resize(frame, (width, max(1, int(h * width / w))))
         return cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
 
     def mjpeg(self):

@@ -6,6 +6,7 @@ Environment variables win over the file so a service unit can inject them.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 
@@ -21,6 +22,7 @@ ENV = {
     "routeguard_device_token": "ROUTEGUARD_DEVICE_TOKEN",  # RouteGuard gateway (modes B/C), revocable there
 }
 _lock = threading.Lock()
+log = logging.getLogger(__name__)
 
 
 def _path():
@@ -30,9 +32,12 @@ def _path():
 
 def _read() -> dict:
     try:
-        data = json.loads(_path().read_text())
+        data = json.loads(_path().read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:   # corrupt / unreadable file (ValueError covers JSON + UTF-8 errors)
+        log.warning("could not read the secrets file: %s", type(exc).__name__)
         return {}
 
 
@@ -51,20 +56,49 @@ def source(name: str) -> str | None:
 
 
 def set_many(values: dict[str, str | None]) -> None:
-    """Merge keys into the file (None or "" removes a key)."""
+    """Merge keys into the file (None or "" removes a key).
+
+    Written to a mode-600 temp file, fsynced and renamed over the old file, so a power cut
+    mid-write leaves either the old or the new secrets - never an empty or truncated file."""
     with _lock:
         data = _read()
         for name, value in values.items():
+            value = str(value).strip() if value is not None else ""
             if value:
-                data[name] = value.strip()
+                data[name] = value
             else:
                 data.pop(name, None)
         path = _path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.unlink(missing_ok=True)       # O_EXCL below: never reuse a file someone else created
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         os.chmod(path, 0o600)
+        _fsync_dir(path.parent)
+
+
+def _fsync_dir(folder) -> None:
+    """Make a rename durable (POSIX); a no-op where directories cannot be opened (Windows)."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def status() -> dict[str, bool]:

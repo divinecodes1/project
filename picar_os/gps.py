@@ -15,6 +15,7 @@ import glob
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -79,14 +80,33 @@ def destination(lat: float, lon: float, brg: float, dist: float) -> tuple[float,
 
 
 # ------------------------------------------------------------------ NMEA
-def _nmea_coord(value: str, hemi: str) -> float | None:
+def _nmea_coord(value: str, hemi: str, limit: float = 180.0) -> float | None:
+    """ddmm.mmmm / dddmm.mmmm + hemisphere -> signed degrees; ValueError on anything malformed.
+
+    A garbled sentence can still pass the 8-bit XOR checksum, so the fields are checked strictly:
+    a valid hemisphere letter, 0 <= minutes < 60 and a finite result within +-limit degrees."""
     if not value:
         return None
-    dot = value.index(".")
+    if hemi not in ("N", "S", "E", "W"):
+        raise ValueError(f"bad hemisphere {hemi!r}")
+    dot = value.index(".") if "." in value else len(value)
+    if dot < 3:
+        raise ValueError(f"bad coordinate {value!r}")
     deg = float(value[:dot - 2])
     minutes = float(value[dot - 2:])
+    if not (math.isfinite(deg) and math.isfinite(minutes)) or deg < 0 or not 0 <= minutes < 60:
+        raise ValueError(f"bad coordinate {value!r}")
     out = deg + minutes / 60
+    if out > limit:
+        raise ValueError(f"coordinate {value!r} out of range")
     return -out if hemi in ("S", "W") else out
+
+
+def _finite(value: str) -> float:
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"not a finite number: {value!r}")
+    return out
 
 
 def parse_nmea(line: str) -> dict | None:
@@ -109,20 +129,24 @@ def parse_nmea(line: str) -> dict | None:
         if kind == "RMC" and len(f) > 8:
             if f[2] != "A":
                 return {"valid": False}
-            out = {"valid": True, "lat": _nmea_coord(f[3], f[4]), "lon": _nmea_coord(f[5], f[6])}
+            out = {"valid": True, "lat": _nmea_coord(f[3], f[4], 90.0), "lon": _nmea_coord(f[5], f[6])}
+            if (out["lat"] is None) != (out["lon"] is None):
+                return None                        # half a position is no position
             if f[7]:
-                out["speed"] = float(f[7]) * 0.514444  # knots -> m/s
+                out["speed"] = abs(_finite(f[7])) * 0.514444  # knots -> m/s
             if f[8]:
-                out["course"] = float(f[8])
+                out["course"] = _finite(f[8]) % 360
             return out
         if kind == "GGA" and len(f) > 9:
             if f[6] in ("", "0"):
                 return {"valid": False}
-            out = {"valid": True, "lat": _nmea_coord(f[2], f[3]), "lon": _nmea_coord(f[4], f[5])}
+            out = {"valid": True, "lat": _nmea_coord(f[2], f[3], 90.0), "lon": _nmea_coord(f[4], f[5])}
+            if (out["lat"] is None) != (out["lon"] is None):
+                return None
             if f[8]:
-                out["accuracy"] = float(f[8]) * 5.0  # HDOP x ~5 m UERE (rough)
+                out["accuracy"] = abs(_finite(f[8])) * 5.0  # HDOP x ~5 m UERE (rough)
             if f[9]:
-                out["alt"] = float(f[9])
+                out["alt"] = _finite(f[9])
             out["sats"] = int(f[7] or 0)
             return out
     except (ValueError, IndexError):
@@ -248,8 +272,14 @@ class GpsService:
             self._set_fix(fix)
         return True
 
-    def update_compass(self, heading: float) -> None:
+    def update_compass(self, heading: float) -> bool:
+        """Phone compass heading in degrees; non-numeric / NaN / inf input is ignored (returns False)
+        so it can never reach the navigation controller."""
+        heading = _opt_float(heading)
+        if heading is None:
+            return False
         self.compass = ((heading + self.store.s.heading_offset) % 360, time.monotonic())
+        return True
 
     def sim_step(self, speed_pct: float, steer_deg: float, dt: float) -> None:
         """Integrate commanded motion with a kinematic bicycle model."""
@@ -309,14 +339,31 @@ class Places:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.lock = threading.Lock()
+        self.items: dict[str, dict] = {}
         try:
-            self.items: dict[str, dict] = json.loads(self.path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            self.items = {}
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as exc:     # corrupt (power cut), unreadable, bad encoding
+            log.warning("saved places %s unreadable (%s); starting empty", self.path, exc)
+            data = {}
+        if isinstance(data, dict):
+            for key, v in data.items():
+                try:
+                    lat, lon = check_coords(v["lat"], v["lon"])
+                except (TypeError, KeyError, ValueError):
+                    continue                     # skip entries that would crash navigation later
+                self.items[str(key)] = {"name": str(v.get("name") or key), "lat": lat, "lon": lon}
 
     def _save(self) -> None:
+        """Atomic write (temp file + fsync + rename): a power cut leaves the old or the new file."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.items, indent=2))
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(self.items, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
 
     def add(self, name: str, lat: float, lon: float) -> dict:
         name = " ".join(name.split())[:40]
@@ -357,7 +404,8 @@ class Places:
         return best[1] if best else None
 
     def list(self) -> list[dict]:
-        return list(self.items.values())
+        with self.lock:
+            return list(self.items.values())
 
 
 class Mission:

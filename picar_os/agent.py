@@ -40,6 +40,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_STEPS = 10                  # tool-use round trips per user request
 MAX_HISTORY = 48                # messages before the conversation starts fresh
 MEMORY = DATA_DIR / "agent_memory.json"
+MAX_NAV_M = 3000                # farthest goal the AI may send the car to on its own (battery ~1 km)
 
 AUTOPILOT_MODES = {
     "off": "manual", "explore": "avoid", "line_follow": "line", "lane_keep": "lane",
@@ -214,16 +215,25 @@ class Memory:
     def __init__(self, path: Path = MEMORY) -> None:
         self.path = path
         try:
-            self.notes: list[str] = json.loads(path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            self.notes = []
+            notes = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):          # missing, unreadable or half-written (power loss)
+            notes = []
+        if not isinstance(notes, list):
+            notes = []
+        self.notes: list[str] = [" ".join(str(n).split())[:200] for n in notes if str(n).strip()][-30:]
 
     def add(self, note: str) -> None:
         note = " ".join(note.split())[:200]
         if note and note not in self.notes:
             self.notes = (self.notes + [note])[-30:]
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.notes, indent=2))
+            # write-then-rename: a power cut mid-write must not corrupt the saved notes
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(self.notes, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
 
     def clear(self) -> None:
         self.notes = []
@@ -404,9 +414,12 @@ class AgentTools:
             raise RuntimeError("Azure Maps isn't set up yet - add the key in Garage > Cloud.")
 
     def t_find_place(self, a):
+        query = " ".join(str(a.get("query", "")).split())[:200]
+        if not query:
+            return "Tell me what to search for.", True
         self._need_maps()
         fix = self.gps.current() if self.gps else None
-        res = self.azure.geocode(str(a.get("query", "")), (fix.lat, fix.lon) if fix else None, top=5)
+        res = self.azure.geocode(query, (fix.lat, fix.lon) if fix else None, top=5)
         if not res:
             return f"No places found for {a.get('query')!r}.", True
         return json.dumps({"results": res[:5]}), False
@@ -430,16 +443,18 @@ class AgentTools:
                 return f"I couldn't find {dest!r} on the map.", True
             target = (found[0]["lat"], found[0]["lon"], found[0]["name"])
         straight = haversine(fix.lat, fix.lon, target[0], target[1])
-        if straight > 3000:
+        if straight > MAX_NAV_M:
             return (f"{target[2]} is {straight / 1000:.1f} km away - too far for me "
                     "(my battery lasts about 1 km of driving)."), True
         from .azure import route_waypoints
         if self.azure and self.azure.maps_ready():
             route = self.azure.walking_route((fix.lat, fix.lon), (target[0], target[1]))
-            wps = route_waypoints(route["points"], 8.0, target[2])
+            wps = route_waypoints(route.get("points") or [], 8.0, target[2])
             dist = route.get("distance_m") or straight
         else:
-            wps, dist = [{"lat": target[0], "lon": target[1], "name": target[2]}], straight
+            wps, dist = [], straight
+        if not wps:                    # no usable path geometry: head straight for the destination
+            wps = [{"lat": target[0], "lon": target[1], "name": target[2]}]
         self.mission.set(wps)
         self.brain.set_mode("navigate")
         return (f"Route to {target[2]}: {dist:.0f} m along paths, {len(wps)} waypoints. "
@@ -514,14 +529,24 @@ class AgentTools:
                 return f"I don't know a place called {a['place']!r}. Saved places: {names}.", True
             lat, lon, name = p["lat"], p["lon"], p["name"]
         elif "lat" in a and "lon" in a:
-            lat, lon, name = float(a["lat"]), float(a["lon"]), "destination"
+            try:
+                lat, lon, name = float(a["lat"]), float(a["lon"]), "destination"
+            except (TypeError, ValueError, OverflowError):
+                return "lat and lon must be numbers.", True
+            if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180) \
+                    or isinstance(a["lat"], bool) or isinstance(a["lon"], bool):
+                return "Those coordinates are not valid (lat -90..90, lon -180..180).", True
+            here = self.gps.current() if self.gps else None
+            if here is not None and haversine(here.lat, here.lon, lat, lon) > MAX_NAV_M:
+                return (f"That point is {haversine(here.lat, here.lon, lat, lon) / 1000:.1f} km away - too far "
+                        "for me (my battery lasts about 1 km of driving)."), True
         else:
             return "Give a place name or lat/lon.", True
         if self.brain.estop:
             return "Cannot navigate while the emergency stop is active.", True
         self.mission.set([{"lat": lat, "lon": lon, "name": name}])
         self.brain.set_mode("navigate")
-        fix = self.gps.current()
+        fix = self.gps.current() if self.gps else None
         if fix is None:
             return f"Navigation to {name} is set, but I have no GPS fix yet, so I'm waiting.", False
         d = haversine(fix.lat, fix.lon, lat, lon)
@@ -809,6 +834,7 @@ class AgentHub:
         self.state = "idle"          # idle | thinking | acting
         self.last_error: str | None = None
         self._running = False
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------- config
@@ -847,8 +873,11 @@ class AgentHub:
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
+        if self._running and self._thread is not None and self._thread.is_alive():
+            return                       # one worker only: two would run requests out of order
         self._running = True
-        threading.Thread(target=self._run, name="agent", daemon=True).start()
+        self._thread = threading.Thread(target=self._run, name="agent", daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         self._running = False
@@ -928,8 +957,11 @@ class AgentHub:
                 self._add("assistant", t)
                 self.speech.say(t)
 
+            acted: list[str] = []
+
             def on_tool(name: str, args: dict, result: str, ok: bool) -> None:
                 self.state = "acting"
+                acted.append(name)
                 self._add("tool", result[:300], tool=name, args=args, ok=ok)
 
             # Nothing may escape this loop: an exception here would kill the worker thread and every
@@ -950,8 +982,14 @@ class AgentHub:
                         self.claude.reset()
                         self.azure_brain.reset()
                         log.warning("%s agent error: %s", backend, msg)
-                        self._add("system", f"AI unavailable ({msg}) - using offline commands.")
-                        self._offline_reply(text, on_text, on_tool)
+                        if acted:
+                            # The AI already acted on this request (it may have driven). Re-running the
+                            # same words through the offline parser would repeat the motion.
+                            self._add("system", f"AI unavailable ({msg}) - request stopped part-way.")
+                            self.speech.say("Sorry, I lost my connection to the AI part-way through that.")
+                        else:
+                            self._add("system", f"AI unavailable ({msg}) - using offline commands.")
+                            self._offline_reply(text, on_text, on_tool)
                 else:
                     self._offline_reply(text, on_text, on_tool)
             except Exception as exc:  # noqa: BLE001

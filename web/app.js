@@ -16,16 +16,25 @@ const state = {
 };
 
 /* =================================================================== API */
-async function api(path, body, method) {
+/* timeoutMs aborts a request that hangs (phone walking out of Wi-Fi range): without it a
+   stalled drive POST keeps drive.busy set and the stop on release could never be sent. */
+async function api(path, body, method, timeoutMs = 0) {
   const opts = body === undefined && !method ? {} : {
     method: method || "POST",
     headers: { "Content-Type": "application/json", "X-Pin": state.pin },
     body: JSON.stringify(body ?? {}),
   };
-  const res = await fetch(path, opts);
+  let timer = null;
+  if (timeoutMs > 0 && window.AbortController) {
+    const ctl = new AbortController();
+    opts.signal = ctl.signal;
+    timer = setTimeout(() => ctl.abort(), timeoutMs);
+  }
+  let res;
+  try { res = await fetch(path, opts); } finally { clearTimeout(timer); }
   if (res.status === 401) {
     const pin = prompt("Enter the PiCar OS PIN");
-    if (pin !== null) { state.pin = pin; ls.set("pin", pin); return api(path, body, method); }
+    if (pin !== null) { state.pin = pin; ls.set("pin", pin); return api(path, body, method, timeoutMs); }
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
@@ -112,7 +121,7 @@ async function sendDrive() {
   try {
     do {
       drive.pending = false;
-      try { await post("/api/drive", { speed: drive.speed, steer: drive.steer }); } catch (_) { /* conn chip shows it */ }
+      try { await api("/api/drive", { speed: drive.speed, steer: drive.steer }, "POST", 1500); } catch (_) { /* conn chip shows it */ }
     } while (drive.pending);
   } finally { drive.busy = false; }
 }
@@ -142,6 +151,20 @@ addEventListener("keydown", (e) => {
   if (k && !keys.has(k)) { keys.add(k); keyDrive(); e.preventDefault(); }
 });
 addEventListener("keyup", (e) => { const k = keyMap[e.key.toLowerCase()]; if (k) { keys.delete(k); keyDrive(); } });
+
+/* Switching app, locking the phone or alt-tabbing while a key or the stick is held never
+   delivers keyup/pointerup: the held key would keep the car driving (timers still fire,
+   throttled, in a hidden tab). Let go of every control and send a stop instead. */
+function releaseControls() {
+  keys.clear();
+  if (driveStick.active) driveStick.end({});
+  drive.speed = 0; drive.steer = 0; drive.held = false;
+  cam.vx = 0; cam.vy = 0;
+  sendDrive();
+}
+addEventListener("blur", releaseControls);
+addEventListener("pagehide", releaseControls);
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseControls(); });
 
 /* ========================================================== drive extras */
 const speedEl = $("#speed");
@@ -282,7 +305,7 @@ function frame() {
 
 async function poll() {
   try {
-    const st = await api("/api/state?events_since=" + state.eventsSince);
+    const st = await api("/api/state?events_since=" + state.eventsSince, undefined, undefined, 5000);
     state.online = true;
     renderState(st);
   } catch (_) {
@@ -708,10 +731,13 @@ const MapView = (() => {
     if (loading) return loading;
     loading = new Promise((resolve, reject) => {
       const css = document.createElement("link");
+      // Subresource Integrity: a tampered CDN copy could otherwise drive the car via this page
       css.rel = "stylesheet"; css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+      css.integrity = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="; css.crossOrigin = "anonymous";
       document.head.append(css);
       const js = document.createElement("script");
       js.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+      js.integrity = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="; js.crossOrigin = "anonymous";
       js.onload = () => resolve(window.L);
       js.onerror = () => reject(new Error("offline"));
       document.head.append(js);
@@ -958,7 +984,7 @@ const Garage = (() => {
     });
   }
   function notes(list, err = false) {
-    $("#gs-notes").innerHTML = (list || []).map((t) => `<p class="${err ? "err" : "warn"}">${t.replace(/</g, "&lt;")}</p>`).join("");
+    $("#gs-notes").innerHTML = (list || []).map((t) => `<p class="${err ? "err" : "warn"}">${esc(t)}</p>`).join("");
   }
   async function gray(action, extra = {}) {
     const btns = $$("#g-cal [data-sample], #gs-save, #gs-undo, #gs-clear");
@@ -1184,6 +1210,7 @@ const Cloud = (() => {
     try { render(await api("/api/cloud")); } catch (e) { toast(e.message, true); }
   }
   function render(c) {
+    const st = c.settings;              // declared before first use (was a TDZ ReferenceError)
     $("#svc-row").innerHTML = chip("Speech", c.speech) + chip("Vision", c.vision) + chip("Maps", c.maps);
     $("#brain-row").innerHTML = `<span class="svc ${c.brain?.configured ? "ok" : ""}"><i></i>Azure brain: ${c.brain?.configured ? "configured" : "not set up"}</span>`
       + `<span class="svc ${c.brain?.backend && c.brain.backend !== "offline" ? "ok" : ""}"><i></i>Answering now: ${c.brain?.backend || "offline"}</span>`;
