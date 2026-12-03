@@ -206,7 +206,7 @@ $("#estop").onclick = () => toggleEstop();
 
 /* ============================================================ live state */
 const MODE_LABEL = (name) => state.info?.modes.find((m) => m.name === name)?.label
-  || { agent: "AI agent", calibrate: "Calibrate", vla: "VLA pilot" }[name] || name;
+  || { agent: "AI agent", calibrate: "Calibrate", vla: "VLA pilot", routeguard: "RouteGuard" }[name] || name;
 
 function decisionOf(st) {
   if (st.estop) return ["bad", "Emergency stop - tap RESUME"];
@@ -253,7 +253,7 @@ function renderState(st) {
   if (st.mode !== "manual" && !drive.held) { cam.pan = st.pan; cam.tilt = st.tilt; }
 
   // autopilot view
-  if (state.view === "auto") { renderAutopilot(st, dec); VLA.update(st.vla); }
+  if (state.view === "auto") { renderAutopilot(st, dec); VLA.update(st.vla); Mission.update(); }
   $(".dock .ai-tab").classList.toggle("thinking", ["thinking", "acting"].includes(ag.state));
 
   for (const ev of st.events || []) {
@@ -361,6 +361,94 @@ const VLA = (() => {
     try { render(await api("/api/vla")); } catch (_) { /* next poll */ } finally { busy = false; }
   }
   return { update };
+})();
+
+/* ===================================================== RouteGuard mission */
+const Mission = (() => {
+  const RUNNING = ["SELF_CHECK", "FOLLOW_ROUTE", "YIELD", "BLOCKED", "JUNCTION", "WAIT_FOR_AI"];
+  const BADGE = { IDLE: "", SELF_CHECK: "wait", FOLLOW_ROUTE: "go", YIELD: "warn", BLOCKED: "warn", JUNCTION: "warn",
+    WAIT_FOR_AI: "ai", ARRIVED: "done", REQUEST_HELP: "bad", FAULT: "bad" };
+  let busy = false, last = null;
+
+  const running = (r) => r && RUNNING.includes(r.state);
+  $("#rg-modes").onclick = guard(async (e) => {
+    const b = e.target.closest("button"); if (!b || b.disabled) return;
+    render(await post("/api/routeguard/mode", { mode: b.dataset.m }));
+  });
+  $("#rg-start").onclick = guard(async () => {
+    const r = await post("/api/routeguard/start", { target: $("#rg-target").value, mode: last?.selected_mode });
+    toast(`Mission to ${r.target.replace("_", " ")} in mode ${r.mode}`);
+    render(r);
+  });
+  $("#rg-stop").onclick = guard(async () => render(await post("/api/routeguard/stop")));
+  $("#rg-token-save").onclick = guard(async () => {
+    const r = await post("/api/routeguard/token", { token: $("#rg-token").value.trim() });
+    $("#rg-token").value = "";
+    toast(r.token_set ? "Device token saved on the car" : "Device token removed");
+    refresh();
+  });
+  $("[data-setting=rg_gateway_url]").addEventListener("change", (e) => {
+    const want = e.target.value.trim().replace(/\/+$/, "");
+    setTimeout(() => { if (want && state.settings?.rg_gateway_url !== want) toast("Gateway URL must start with https://", true); }, 600);
+  });
+
+  function check(name, v) {
+    const cls = v === true ? "ok" : v === false ? "bad" : "wait";
+    return `<span class="rg-chip ${cls}">${esc(name)}${v === null || v === undefined ? " …" : ""}</span>`;
+  }
+  function render(r) {
+    if (!r) return;
+    last = r;
+    const badge = $("#rg-state");
+    badge.textContent = r.state.replace(/_/g, " ");
+    badge.className = "rg-badge " + (BADGE[r.state] || "");
+    $("#rg-status").textContent = r.state === "IDLE" ? "No mission running." : cap(r.status || r.reason || "");
+    const run = running(r);
+    $$("#rg-modes button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.m === r.selected_mode);
+      b.disabled = run || r.moving;                // decision mode changes only while stopped
+    });
+    $("#rg-target").disabled = run;
+    $("#rg-start").hidden = run;
+    $("#rg-stop").hidden = !(run || r.active);
+    const sc = r.self_check || {};
+    const det = r.detector || {};
+    const notes = [];
+    if (sc.detail?.detector_note) notes.push(sc.detail.detector_note);
+    if (sc.detail && !sc.detail.floor_sensors_calibrated) notes.push("Floor sensors not calibrated (Garage › Calibrate)");
+    if (sc.detail && String(sc.detail.thresholds).startsWith("missing")) notes.push("Thresholds " + sc.detail.thresholds);
+    $("#rg-checks").innerHTML = ["camera", "model", "calibration", "network"].filter((k) => k in sc)
+      .map((k) => check(k, sc[k])).join("") + notes.map((n) => `<span class="rg-note">${esc(n)}</span>`).join("");
+    $("#rg-tracks").innerHTML = (r.tracks || []).map((t) =>
+      `<li><span class="grow">#${t.track_id} ${esc(t.label)} <span class="tag">· ${t.in_route ? "in route" : "aside"} · h ${Math.round((t.box[3] - t.box[1]) * 100)}%</span></span>` +
+      `<span class="conf"><i style="width:${Math.round(t.score * 100)}%"></i></span><span class="tag">${Math.round(t.score * 100)}%</span></li>`).join("")
+      || `<li class="muted">None${r.candidates ? ` (${r.candidates} unconfirmed)` : ""}</li>`;
+    const d = r.last_decision, v = r.validator;
+    let html = '<span class="muted">No decision yet</span>';
+    if (d || (v && v !== "ok")) {
+      html = d ? `<b>${esc(d.action_taken)}</b>${d.action_taken !== d.action ? ` <span class="tag">(suggested ${esc(d.action)})</span>` : ""}` +
+        `<small>mode ${esc(d.mode)} · ${esc(d.event_type)} · ${esc(d.reason_code)} · ${Number(d.latency_s ?? 0).toFixed(2)} s` +
+        `${d.confidence != null ? ` · conf ${Number(d.confidence).toFixed(2)}` : ""}${d.note ? " · " + esc(d.note) : ""}</small>` : "";
+      html += `<small class="rg-val ${v === "ok" ? "ok" : "bad"}">validator: ${esc(v || "—")}</small>`;
+    }
+    $("#rg-decision").innerHTML = html;
+    $("#rg-meta").innerHTML = `Detector: ${esc(det.source || "none")} ${esc(det.version || "")} · ${det.fps || 0} fps` +
+      ` · thresholds ${esc(det.thresholds_version || "unknown")}` +
+      (r.selected_mode !== "A" ? ` · gateway ${r.gateway?.url ? "set" : "not set"}, token ${r.gateway?.token_set ? "set" : "not set"}` : "") +
+      (r.session ? ` · <a href="${esc(r.events_url)}" target="_blank" rel="noopener">session log ${esc(r.session)}</a>` : "");
+    $("#rg-token-state").textContent = r.gateway?.token_set ? "(set)" : "(not set)";
+  }
+  async function refresh() {
+    if (busy || !state.info?.features?.routeguard) return;
+    busy = true;
+    try { render(await api("/api/routeguard/status")); } catch (_) { /* next poll */ } finally { busy = false; }
+  }
+  function update() {
+    const on = !!state.info?.features?.routeguard;
+    $("#rg-card").hidden = !on;
+    if (on) refresh();
+  }
+  return { update, refresh };
 })();
 
 const decisionLog = [];

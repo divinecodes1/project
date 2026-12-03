@@ -1,4 +1,4 @@
-"""Secret keys (Anthropic, Azure) stored on the Pi only: data/secrets.json, mode 600.
+"""Secret keys (Anthropic, Azure, RouteGuard gateway token) stored on the Pi only: data/secrets.json, mode 600.
 
 Secrets are never returned by the API - the UI only learns whether each one is set.
 Environment variables win over the file so a service unit can inject them.
@@ -18,6 +18,7 @@ ENV = {
     "azure_vision_key": "AZURE_VISION_KEY",  # optional separate Vision key
     "azure_maps_key": "AZURE_MAPS_KEY",
     "azure_openai_key": "AZURE_OPENAI_KEY",  # optional; defaults to the AI services key
+    "routeguard_device_token": "ROUTEGUARD_DEVICE_TOKEN",  # RouteGuard gateway (modes B/C), revocable there
 }
 _lock = threading.Lock()
 

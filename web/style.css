@@ -565,3 +565,28 @@ ol.plist li.current::before { background: var(--accent); color: var(--accent-ink
 .vla-opts summary { cursor: pointer; color: var(--muted); padding: 4px 0; }
 .vla-opts .row span { flex: 1; }
 .vla-opts select { max-width: 55%; }
+
+/* ---------- RouteGuard mission panel */
+.rg-card h3 { flex-wrap: wrap; }
+.rg-badge { margin-left: auto; font-size: 13px; font-weight: 800; letter-spacing: .04em; padding: 5px 12px; border-radius: 999px; background: var(--solid-2); color: var(--muted); }
+.rg-badge.go { background: rgba(34, 211, 238, .16); color: var(--accent); }
+.rg-badge.wait { background: rgba(255, 255, 255, .08); color: var(--text); }
+.rg-badge.warn { background: rgba(251, 191, 36, .16); color: #fde68a; }
+.rg-badge.ai { background: rgba(167, 139, 250, .18); color: var(--ai); animation: pulse-ai 1.6s infinite; }
+.rg-badge.done { background: rgba(52, 211, 153, .16); color: var(--ok); }
+.rg-badge.bad { background: rgba(244, 63, 94, .18); color: #fda4af; }
+.rg-status { font-size: 13px; margin: -4px 0 6px; }
+.rg-modes { grid-template-columns: repeat(3, auto); margin: 0; }
+.rg-modes button:disabled { opacity: .45; }
+.rg-actions { margin: 10px 0; }
+.rg-checks { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+.rg-chip { font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--solid-2); color: var(--muted); }
+.rg-chip.ok { background: rgba(52, 211, 153, .15); color: var(--ok); }
+.rg-chip.bad { background: rgba(244, 63, 94, .15); color: #fda4af; }
+.rg-note { font-size: 12px; color: #fde68a; flex-basis: 100%; }
+.rg-h { font-size: 12.5px; color: var(--muted); margin: 6px 0; font-weight: 600; }
+.rg-decision b { font-size: 15px; }
+.rg-decision small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+.rg-decision .rg-val.ok { color: var(--ok); }
+.rg-decision .rg-val.bad { color: #fda4af; }
+.rg-meta a { color: var(--accent); }

@@ -1,0 +1,12 @@
+# RouteGuard training / export / evaluation - course Linux workstation, Kaggle or Colab (never the Pi).
+# IMX500 export (format="imx") needs Linux x86-64, Python 3.10-3.12 and Java >= 17; Ultralytics installs
+# model-compression-toolkit and imx500-converter itself on first export. Record the versions that were
+# actually used: train_grid.py and export_imx500.py write the Ultralytics version into their summaries.
+ultralytics>=8.3.0          # YOLO11n + IMX export; use a release whose docs list YOLO11n IMX export
+torch>=2.1                  # GPU build for training; the IMX export may pin its own range (see README)
+numpy>=1.24
+opencv-python>=4.6,<5       # 5.x moved Haar cascades (blur-faces) out of the main package
+matplotlib>=3.7             # PR curve plots (thresholds.py)
+pyyaml>=6.0
+pytest>=7                   # tests/test_training_tools.py
+# On the Pi (record_on_car.py): nothing to pip install - python3-picamera2 and imx500-all/imx500-tools via apt.

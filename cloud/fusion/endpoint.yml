@@ -1,0 +1,5 @@
+# Azure ML managed online endpoint for the RouteGuard fusion MLP (mode C). Key auth: the gateway
+# sends the key; the car never sees it. Created by deploy_endpoint.sh for a test window only.
+$schema: https://azuremlschemas.azureedge.net/latest/managedOnlineEndpoint.schema.json
+name: routeguard-fusion
+auth_mode: key

@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cv2
-from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, make_response, request, send_from_directory
 
 from . import __version__, system
 from . import secrets
@@ -30,10 +30,12 @@ from .agent import MODEL, AgentHub, AgentTools, Memory
 from .azure import VOICES, AzureError, AzureServices, route_waypoints
 from .battery import BatteryMonitor
 from .brain import Brain
-from .camera import AI_MODEL, FRONT_SENSOR, REAR_SENSOR, Camera
+from .camera import FRONT_SENSOR, REAR_SENSOR, Camera, select_ai_model
 from .gps import GpsService, Mission, Places
 from .hardware import Hardware
 from .perception import Perception
+from .routeguard.cloud_client import TOKEN_SECRET as RG_TOKEN_SECRET
+from .routeguard.mode import DEFAULT_LINE_REF, CameraDetections, RouteGuard
 from .settings import DATA_DIR, SettingsStore
 from .speech import Listener, Speech
 from .scout import Scout
@@ -51,7 +53,7 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
                places: Places | None = None, listener: Listener | None = None,
                https_port: int | None = None, azure: AzureServices | None = None,
                scout: Scout | None = None, rear: Camera | None = None,
-               vla: VLAPilot | None = None) -> Flask:
+               vla: VLAPilot | None = None, routeguard: RouteGuard | None = None) -> Flask:
     app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
     hw, cam, store = brain.hw, brain.cam, brain.store
     gps, mission, perception, speech = brain.gps, brain.mission, brain.perception, brain.speech
@@ -155,7 +157,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
                    for m in brain.modes.values() if not m.hidden],
             features={"detector": bool(perception and perception.detector_ok),
                       "agent": hub is not None, "voice": listener is not None, "gps": gps is not None,
-                      "rear_camera": rear is not None, "vla": vla is not None},
+                      "rear_camera": rear is not None, "vla": vla is not None,
+                      "routeguard": routeguard is not None},
         )
 
     @app.get("/api/state")
@@ -437,6 +440,66 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
                     return jsonify(error="Release the emergency stop first"), 409
                 vla.start(b.get("instruction", ""), b.get("minutes"))
         return jsonify(vla.status())
+
+    # ------------------------------------------------------------- RouteGuard mission (docs/ROUTEGUARD.md)
+    def need_rg() -> RouteGuard:
+        if routeguard is None:
+            abort(make_response(jsonify(error="RouteGuard not available"), 503))
+        return routeguard
+
+    @app.get("/api/routeguard/status")
+    def rg_status():
+        return jsonify(need_rg().status())
+
+    @app.post("/api/routeguard/start")
+    def rg_start():
+        b = body()
+        if hub:
+            hub.cancel()                    # one driver at a time
+        if vla:
+            vla.stop("RouteGuard mission started")
+        return jsonify(need_rg().start(b.get("target") or None, b.get("mode") or None))
+
+    @app.post("/api/routeguard/stop")
+    def rg_stop():
+        return jsonify(need_rg().stop("operator"))
+
+    @app.post("/api/routeguard/mode")
+    def rg_mode():
+        return jsonify(need_rg().set_decision_mode(str(body().get("mode", ""))))
+
+    @app.post("/api/routeguard/token")
+    def rg_token():
+        """Device token for the gateway (write-only, like every other secret)."""
+        need_rg()
+        tok = str(body().get("token", "")).strip()
+        if tok and (len(tok) < 16 or " " in tok):
+            raise ValueError("that does not look like a RouteGuard device token")
+        secrets.set_many({RG_TOKEN_SECRET: tok or None})
+        return jsonify(ok=True, token_set=bool(secrets.get(RG_TOKEN_SECRET)))
+
+    @app.get("/api/routeguard/events")
+    def rg_events():
+        rg = need_rg()
+        session = request.args.get("session")
+        if not session:
+            return jsonify(sessions=rg.sessions())
+        try:
+            return jsonify(session=session, events=rg.events(session, request.args.get("limit", 500, type=int)))
+        except LookupError as exc:
+            return jsonify(error=str(exc)), 404
+
+    @app.get("/api/routeguard/image")
+    def rg_image():
+        rg = need_rg()
+        name = request.args.get("name", "")
+        if "/" in name or "\\" in name or not name.endswith(".jpg"):
+            abort(404)
+        try:
+            folder = rg.session_dir(request.args.get("session", "")) / "images"
+        except LookupError:
+            abort(404)
+        return send_from_directory(folder, name)
 
     # ------------------------------------------------------------- AI agent & voice
     @app.post("/api/agent/message")
@@ -729,9 +792,15 @@ def main(argv: list[str] | None = None) -> None:
 
     store = SettingsStore()
     hw = Hardware(simulate=args.simulate)
+    # IMX500 network: stock SSD or the RouteGuard YOLO export (rg_detector); a missing RouteGuard
+    # model falls back to the stock one and is flagged in the Mission panel and SELF_CHECK
+    ai = select_ai_model(store.s.rg_detector, store.s.ai_camera_detection)
+    if ai["note"]:
+        log.warning(ai["note"])
     cam = Camera(hflip=store.s.cam_hflip, vflip=store.s.cam_vflip, simulate=args.simulate,
-                 sensor=FRONT_SENSOR, name="front",
-                 ai_model=AI_MODEL if store.s.ai_camera_detection and Path(AI_MODEL).exists() else None)
+                 sensor=FRONT_SENSOR, name="front", ai_model=ai["model"], ai_labels=ai["labels"],
+                 ai_kind=ai["kind"], ai_source=ai["source"], detector_version=ai["detector_version"],
+                 ai_note=ai["note"])
     rear = None
     if store.s.rear_camera:
         rear = Camera(fps=15, hflip=store.s.rear_hflip, vflip=store.s.rear_vflip, simulate=args.simulate,
@@ -749,6 +818,10 @@ def main(argv: list[str] | None = None) -> None:
     brain = Brain(hw, cam, store, perception, gps, mission, speech, power=power, places=places)
     power.speed_fn = lambda: brain.telemetry.get("speed", 0)
     power.on_event = brain.battery_event
+    routeguard = RouteGuard(store, CameraDetections(cam), sonar_ok=lambda: bool(getattr(hw, "sonar_ok", True)),
+                            line_calibrated=lambda: [float(v) for v in hw.line_reference] != DEFAULT_LINE_REF,
+                            jpeg_source=lambda: cam.jpeg_for_ai(640))
+    routeguard.attach(brain)
     azure = AzureServices(store)
     speech.azure = azure
     scout = Scout(brain, cam, perception, azure, speech, store, gps)
@@ -762,7 +835,8 @@ def main(argv: list[str] | None = None) -> None:
     tls = ensure_certificate() if args.https_port else None
     https_port = args.https_port if tls else None
     app = create_app(brain, pin=os.environ.get("PICAR_OS_PIN") or None, hub=hub, places=places,
-                     listener=listener, https_port=https_port, azure=azure, scout=scout, rear=rear, vla=vla)
+                     listener=listener, https_port=https_port, azure=azure, scout=scout, rear=rear, vla=vla,
+                     routeguard=routeguard)
 
     def on_term(*_):
         raise SystemExit(0)

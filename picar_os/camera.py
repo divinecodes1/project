@@ -8,9 +8,17 @@ Cameras are picked by sensor model, not by index, so a change in start-up
 order can never swap them. Perception runs in its own thread (perception.py)
 on the newest front frame; the UI draws detections as an AR overlay, so the
 video itself stays clean.
+
+The IMX500 runs either the stock SSD-MobileNet (COCO) or the RouteGuard YOLO
+export (models/routeguard, setting rg_detector). For RouteGuard every box down
+to the contract's MIN_THRESHOLD is kept in `ai_raw`, because the track filter
+applies the per-class thresholds; `ai_detections` stays the overlay/perception
+list at `ai_threshold`. Loading a network takes 32-45 s (measured), so the
+model is chosen at start-up and a mission's SELF_CHECK waits for it.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -20,6 +28,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .routeguard.contract import CLASSES, MIN_THRESHOLD, MODEL_LABELS, MODEL_RPK, THRESHOLDS_JSON
+
 log = logging.getLogger(__name__)
 
 FRONT_SENSOR = "imx500"
@@ -28,6 +38,44 @@ AI_MODEL = "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x
 AI_LABELS = Path(__file__).resolve().parent.parent / "models" / "coco_labels_90.txt"
 REAR_SENSOR = "ov5647"
 IDLE_STOP_S = 5.0          # on-demand camera: stop streaming this long after the last viewer
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def select_ai_model(rg_detector: str, stock_enabled: bool = True, root: Path = PROJECT_ROOT,
+                    stock_model: str = AI_MODEL) -> dict:
+    """Which IMX500 network to load: {model, labels, kind, source, detector_version, note}.
+
+    rg_detector == "routeguard" loads models/routeguard/network.rpk + labels.txt (YOLO export).
+    Missing files or labels that differ from the contract's CLASSES fall back to the stock SSD
+    with `note` set, so the console and SELF_CHECK can flag it instead of running a wrong model.
+    """
+    stock = {"model": stock_model if stock_enabled and Path(stock_model).exists() else None,
+             "labels": str(AI_LABELS), "kind": "ssd", "source": "stock",
+             "detector_version": "stock:" + Path(stock_model).stem, "note": None}
+    if rg_detector != "routeguard":
+        return stock
+    rpk, labels = root / MODEL_RPK, root / MODEL_LABELS
+    problem = None
+    if not rpk.exists():
+        problem = f"{MODEL_RPK} not found"
+    elif not labels.exists():
+        problem = f"{MODEL_LABELS} not found"
+    else:
+        names = [ln.strip() for ln in labels.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if names != list(CLASSES):
+            problem = f"{MODEL_LABELS} is {names}, expected {list(CLASSES)}"
+    if problem:
+        # stock model regardless of ai_camera_detection: the operator asked for on-sensor detection
+        stock["model"] = stock_model if Path(stock_model).exists() else None
+        return {**stock, "note": f"RouteGuard model not loaded ({problem}); using the stock model"}
+    version = "routeguard:" + rpk.stem
+    try:
+        version = str(json.loads((root / THRESHOLDS_JSON).read_text(encoding="utf-8"))
+                      .get("detector_version") or version)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"model": str(rpk), "labels": str(labels), "kind": "yolo", "source": "routeguard",
+            "detector_version": version, "note": None}
 
 
 def pick_index(infos: list[dict], model: str | None) -> int | None:
@@ -52,7 +100,9 @@ class Camera:
                  hflip=False, vflip=False, simulate=False, sensor: str | None = None,
                  name: str = "front", on_demand: bool = False,
                  wb_fn: Callable[[], tuple[float, float] | None] | None = None,
-                 ai_model: str | None = None, ai_threshold: float = 0.45) -> None:
+                 ai_model: str | None = None, ai_threshold: float = 0.45,
+                 ai_labels: str | Path | None = None, ai_kind: str = "ssd", ai_source: str = "stock",
+                 detector_version: str = "", ai_note: str | None = None) -> None:
         self.size = (width, height)
         self.fps = fps
         self.quality = quality
@@ -90,7 +140,16 @@ class Camera:
         self.ai_hz = 0.0
         self._ai_n, self._ai_t0 = 0, time.monotonic()
         self._ai_labels: list[str] = []
+        self._ai_intr = None                  # intrinsics set here for YOLO exports (else the .rpk's own)
         self.ai_top: tuple[str, float] | None = None    # strongest raw detection, for diagnostics
+        self.ai_labels_path = Path(ai_labels) if ai_labels else AI_LABELS
+        self.ai_kind = ai_kind                # "ssd" (stock) | "yolo" (Ultralytics IMX export)
+        self.ai_source = ai_source            # "stock" | "routeguard"
+        self.ai_note = ai_note                # set when a requested model could not be loaded
+        self.detector_version = detector_version
+        # every box >= the contract floor, for the RouteGuard track filter: (seq, t, [(label, score, box)])
+        self.ai_floor = MIN_THRESHOLD
+        self.ai_raw: tuple[int, float, list[tuple[str, float, tuple[float, float, float, float]]]] = (0, 0.0, [])
 
     # --------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -139,7 +198,18 @@ class Camera:
             imx = IMX500(self.ai_model)
             if imx.camera_num != index:
                 raise RuntimeError(f"IMX500 is camera {imx.camera_num}, expected {index}")
-            self._ai_labels = [ln.strip() for ln in AI_LABELS.read_text().splitlines()]
+            if self.ai_kind == "yolo":
+                # Ultralytics IMX exports: boxes in input pixels, x first. A bare .rpk may carry no
+                # intrinsics, so set the two flags explicitly (course tip: "boxes in the wrong place").
+                from picamera2.devices.imx500 import NetworkIntrinsics
+                intr = imx.network_intrinsics or NetworkIntrinsics()
+                intr.task = "object detection"
+                intr.bbox_normalization = True
+                intr.bbox_order = "xy"
+                intr.update_with_defaults()
+                self._ai_intr = intr          # IMX500.network_intrinsics is read-only (and may be None)
+            self._ai_labels = [ln.strip() for ln in self.ai_labels_path.read_text().splitlines()
+                               if ln.strip() or self.ai_kind == "ssd"]
             self.imx500 = imx
             log.info("%s camera: on-sensor detection with %s", self.name, Path(self.ai_model).name)
         except Exception as exc:  # noqa: BLE001 - fall back to CPU detection
@@ -154,13 +224,13 @@ class Camera:
         if outputs is None:
             return                          # no new inference result with this frame
         boxes, scores, classes = outputs[0][0], outputs[1][0], outputs[2][0]
-        intr = imx.network_intrinsics
+        intr = self._ai_intr or imx.network_intrinsics
         if intr is not None and intr.bbox_normalization:
             boxes = boxes / imx.get_input_size()[1]
         if intr is not None and intr.bbox_order == "xy":
             boxes = boxes[:, [1, 0, 3, 2]]
         w, h = self.size
-        dets = []
+        dets, raw = [], []
         if len(scores):
             k = int(np.argmax(scores))
             j = int(classes[k])
@@ -168,7 +238,7 @@ class Camera:
             self.ai_top = (self._ai_labels[j] if 0 <= j < len(self._ai_labels) else str(j), round(float(scores[k]), 2),
                            [round(x / w, 2), round(y / h, 2), round((x + bw) / w, 2), round((y + bh) / h, 2)])
         for box, score, cls in zip(boxes, scores, classes):
-            if float(score) < self.ai_threshold:
+            if float(score) < min(self.ai_threshold, self.ai_floor):
                 continue
             x, y, bw, bh = imx.convert_inference_coords(tuple(float(v) for v in box), metadata, self._picam)
             x0, y0 = max(0.0, x / w), max(0.0, y / h)
@@ -179,8 +249,13 @@ class Camera:
             label = self._ai_labels[i] if 0 <= i < len(self._ai_labels) else str(i)
             if label in ("-", ""):
                 continue
-            dets.append((label, float(score), (x0, y0, x1, y1)))
+            det = (label, float(score), (x0, y0, x1, y1))
+            if det[1] >= self.ai_floor:
+                raw.append(det)
+            if det[1] >= self.ai_threshold:
+                dets.append(det)
         self.ai_detections, self.ai_t = dets, time.monotonic()
+        self.ai_raw = (self.ai_raw[0] + 1, self.ai_t, raw)     # one tuple swap: readers never see a mix
         self.ai_ok = True
         self._ai_n += 1
         if self.ai_t - self._ai_t0 >= 2:
@@ -316,7 +391,9 @@ class Camera:
     def status(self) -> dict:
         return {"available": self.available, "fps": self.fps_measured, "error": self.error,
                 "ai": {"model": Path(self.ai_model).stem if self.ai_model else None, "ok": self.ai_ok,
-                       "hz": self.ai_hz, "error": self.ai_error, "top": self.ai_top} if self.ai_model else None,
+                       "hz": self.ai_hz, "error": self.ai_error, "top": self.ai_top,
+                       "source": self.ai_source, "kind": self.ai_kind, "version": self.detector_version,
+                       "note": self.ai_note} if self.ai_model else None,
                 "streaming": self._streaming if self.on_demand else self.available, "sensor": self.sensor}
 
     def frame_with_seq(self) -> tuple[int, np.ndarray | None]:

@@ -1,0 +1,337 @@
+"""Teleop dataset recorder: drive the car by hand, record what it saw, sensed and did.
+
+Builds training data for the VLA pilot (and for a small on-car student policy). While you drive
+in Manual mode, every control tick (default 10 Hz) stores:
+
+  front camera   JPEG (front/<step>.jpg)
+  rear camera    JPEG (rear/<step>.jpg), if the car has one
+  ultrasonic     filtered distance (cm, None = nothing in range), closing speed, sensor health
+  grayscale      the three raw channels, line state and the edge (cliff) flag
+  action         the command the car actually EXECUTED after the safety layers (speed %, steer deg,
+                 camera pan/tilt deg) - this is what a policy learns - plus the joystick command
+                 (operator intent) and any safety intervention, so overridden steps can be filtered
+
+Layout, one folder per episode (data/teleop/<episode_id>/):
+  episode.json   task instruction, operator, scene tags, rate, result, counts
+  steps.jsonl    one JSON line per step (see Step below)
+  front/000000.jpg, rear/000000.jpg
+
+Why these choices (research_notes/VLA models for small robot cars/data_training_small_cars.md):
+log at the control rate with the executed command, not only at model-query times; about 50
+episodes per task to start; an "erase last seconds" button and idle skipping as in DonkeyCar,
+because clean, consistent driving matters more than volume. training/vla/convert_to_lerobot.py
+turns the episodes into a LeRobot v3 dataset.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .settings import DATA_DIR
+
+log = logging.getLogger("picar.teleop")
+
+TELEOP_DIR = DATA_DIR / "teleop"
+RESULTS = ("success", "failure", "discard")
+
+
+@dataclass
+class Step:
+    step: int
+    t: float                          # seconds since episode start (monotonic)
+    t_wall: float
+    # observation
+    front: str | None                 # relative image path, None if no fresh frame
+    rear: str | None
+    front_seq: int | None             # camera frame counters, to spot stale/duplicated frames
+    rear_seq: int | None
+    ultrasonic_cm: float | None
+    closing_speed: float | None       # cm/s towards the obstacle
+    sonar_ok: bool
+    grayscale: list[int]
+    line: list[int]                   # [left, centre, right], 1 = on the line
+    cliff: bool
+    battery_soc: float | None
+    # action (executed, after safety layers)
+    speed: float                      # % of top speed, negative = reverse
+    steer: float                      # degrees, -30 left .. +30 right
+    pan: float
+    tilt: float
+    # operator intent and context
+    joy_speed: float                  # joystick command before safety layers
+    joy_steer: float
+    mode: str
+    intervention: str | None          # "<layer>: <reason>" when a safety layer changed the command
+    estop: bool
+
+
+@dataclass
+class Episode:
+    episode_id: str
+    task: str                         # natural-language instruction, e.g. "drive to the red box"
+    operator: str = ""
+    scene: str = ""                   # e.g. "lab-floor", "demo-room"
+    lighting: str = ""
+    notes: str = ""
+    rate_hz: float = 10.0
+    image_width: int = 320
+    started: float = 0.0              # unix time
+    duration_s: float = 0.0
+    steps: int = 0
+    front_frames: int = 0
+    rear_frames: int = 0
+    skipped_idle: int = 0
+    erased: int = 0
+    result: str | None = None         # success | failure | discard (set when the episode ends)
+    software: dict = field(default_factory=dict)
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "episode"
+
+
+class TeleopRecorder:
+    """Records manual-driving episodes in a background thread. One episode at a time."""
+
+    def __init__(self, brain, front_cam=None, rear_cam=None, base_dir: Path | str = TELEOP_DIR,
+                 clock=time.monotonic, wall=time.time) -> None:
+        self.brain, self.front_cam, self.rear_cam = brain, front_cam, rear_cam
+        self.base_dir = Path(base_dir)
+        self.clock, self.wall = clock, wall
+        self.lock = threading.Lock()
+        self.episode: Episode | None = None
+        self.dir: Path | None = None
+        self._steps_f = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._t0 = 0.0
+        self._last_seq = {"front": None, "rear": None}
+        self._idle_since: float | None = None
+        self.skip_idle_s = 2.0            # drop steps after the car has been still this long
+        self.require_manual = True
+        self.last_error: str | None = None
+
+    # ------------------------------------------------------------- control
+    @property
+    def recording(self) -> bool:
+        return self.episode is not None
+
+    def start(self, task: str, operator: str = "", scene: str = "", lighting: str = "", notes: str = "",
+              rate_hz: float = 10.0, image_width: int = 320) -> Episode:
+        task = " ".join(str(task).split())
+        if not task:
+            raise ValueError("give the episode a task instruction, e.g. 'drive to the red box'")
+        if self.recording:
+            raise RuntimeError("already recording - stop the current episode first")
+        rate_hz = max(1.0, min(20.0, float(rate_hz)))     # the control loop runs at 20 Hz
+        image_width = int(max(160, min(640, image_width)))
+        now_wall = self.wall()
+        ep_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_wall)) + "-" + _slug(task)
+        d = self.base_dir / ep_id
+        (d / "front").mkdir(parents=True, exist_ok=True)
+        if self.rear_cam is not None:
+            (d / "rear").mkdir(exist_ok=True)
+        ep = Episode(ep_id, task, operator.strip(), scene.strip(), lighting.strip(), notes.strip(),
+                     rate_hz, image_width, now_wall, software={"recorder": 1})
+        with self.lock:
+            self.episode, self.dir = ep, d
+            self._steps_f = open(d / "steps.jsonl", "a", encoding="utf-8")
+            self._t0 = self.clock()
+            self._last_seq = {"front": None, "rear": None}
+            self._idle_since = None
+            self.last_error = None
+        self._write_meta()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="teleop-recorder", daemon=True)
+        self._thread.start()
+        log.info("recording episode %s: %s", ep_id, task)
+        return ep
+
+    def stop(self, result: str = "success", notes: str = "") -> Episode | None:
+        """End the episode. result: success | failure | discard (discard deletes it)."""
+        if result not in RESULTS:
+            raise ValueError(f"result must be one of {RESULTS}")
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+        with self.lock:
+            ep, d = self.episode, self.dir
+            if ep is None:
+                return None
+            if self._steps_f:
+                self._steps_f.close()
+                self._steps_f = None
+            ep.duration_s = round(self.clock() - self._t0, 2)
+            ep.result = result
+            if notes:
+                ep.notes = (ep.notes + " | " + notes.strip()).strip(" |")
+            self.episode, self.dir = None, None
+        if result == "discard":
+            shutil.rmtree(d, ignore_errors=True)
+            log.info("discarded episode %s", ep.episode_id)
+        else:
+            self._write_meta(ep, d)
+            log.info("saved episode %s (%d steps, %s)", ep.episode_id, ep.steps, result)
+        return ep
+
+    def erase_last(self, seconds: float = 5.0) -> int:
+        """Delete the last `seconds` of the running episode (a mistake you want gone). Returns steps removed."""
+        with self.lock:
+            ep, d = self.episode, self.dir
+            if ep is None or self._steps_f is None:
+                return 0
+            self._steps_f.flush()
+            path = d / "steps.jsonl"
+            lines = path.read_text(encoding="utf-8").splitlines()
+            cutoff = (self.clock() - self._t0) - max(0.0, float(seconds))
+            keep, drop = [], []
+            for line in lines:
+                (drop if json.loads(line)["t"] >= cutoff else keep).append(line)
+            for line in drop:
+                rec = json.loads(line)
+                for key in ("front", "rear"):
+                    if rec.get(key):
+                        (d / rec[key]).unlink(missing_ok=True)
+                        ep.front_frames -= key == "front"
+                        ep.rear_frames -= key == "rear"
+            self._steps_f.close()
+            path.write_text("".join(x + "\n" for x in keep), encoding="utf-8")
+            self._steps_f = open(path, "a", encoding="utf-8")
+            ep.steps -= len(drop)
+            ep.erased += len(drop)
+        self._write_meta()
+        return len(drop)
+
+    def status(self) -> dict:
+        ep = self.episode
+        out = {"recording": ep is not None, "error": self.last_error,
+               "rear_camera": self.rear_cam is not None, "dir": str(self.base_dir)}
+        if ep:
+            out.update(episode_id=ep.episode_id, task=ep.task, steps=ep.steps,
+                       seconds=round(self.clock() - self._t0, 1), front_frames=ep.front_frames,
+                       rear_frames=ep.rear_frames, skipped_idle=ep.skipped_idle, rate_hz=ep.rate_hz)
+        return out
+
+    # ------------------------------------------------------------- loop
+    def _run(self) -> None:
+        period = 1.0 / self.episode.rate_hz
+        if self.rear_cam is not None:
+            try:
+                self.rear_cam._demand(wait=2.0)       # wake the on-demand rear camera before step 0
+            except Exception as exc:  # noqa: BLE001
+                log.warning("rear camera did not start: %s", exc)
+        nxt = self.clock()
+        while not self._stop.is_set():
+            try:
+                self.record_step()
+            except Exception as exc:  # noqa: BLE001 - never take the car down for a log
+                self.last_error = f"{exc.__class__.__name__}: {exc}"
+                log.exception("recorder step failed")
+            nxt += period
+            delay = nxt - self.clock()
+            if delay < -period:                       # fell behind (slow SD card): don't burst
+                nxt = self.clock()
+                delay = 0
+            self._stop.wait(max(0.0, delay))
+
+    def record_step(self) -> bool:
+        """Record one step now. Returns False if it was skipped (not manual, idle)."""
+        b = self.brain
+        tel = dict(getattr(b, "telemetry", {}) or {})
+        mode = str(tel.get("mode", getattr(getattr(b, "mode", None), "name", "")))
+        with getattr(b, "lock", threading.Lock()):
+            joy_speed = float(getattr(b, "manual_speed", 0.0))
+            joy_steer = float(getattr(b, "manual_steer", 0.0))
+        speed = float(tel.get("speed") or 0.0)
+        now = self.clock()
+        with self.lock:
+            ep, d = self.episode, self.dir
+            if ep is None:
+                return False
+            if self.require_manual and mode != "manual":
+                return False
+            moving = abs(speed) > 0.5 or abs(joy_speed) > 0.5
+            if moving:
+                self._idle_since = None
+            else:
+                self._idle_since = self._idle_since if self._idle_since is not None else now
+                if now - self._idle_since > self.skip_idle_s:
+                    ep.skipped_idle += 1
+                    return False
+            n = ep.steps
+            front, fseq = self._save_frame(self.front_cam, "front", n, ep.image_width, d)
+            rear, rseq = self._save_frame(self.rear_cam, "rear", n, ep.image_width, d)
+            ep.front_frames += front is not None
+            ep.rear_frames += rear is not None
+            iv = tel.get("intervention")
+            step = Step(
+                step=n, t=round(now - self._t0, 3), t_wall=round(self.wall(), 3),
+                front=front, rear=rear, front_seq=fseq, rear_seq=rseq,
+                ultrasonic_cm=tel.get("distance"), closing_speed=tel.get("closing_speed"),
+                sonar_ok=bool(tel.get("sonar_ok", True)), grayscale=list(tel.get("grayscale") or []),
+                line=list(tel.get("line") or []), cliff=bool(tel.get("cliff", False)),
+                battery_soc=tel.get("battery_soc"),
+                speed=speed, steer=float(tel.get("steer") or 0.0),
+                pan=float(tel.get("pan") or 0.0), tilt=float(tel.get("tilt") or 0.0),
+                joy_speed=round(joy_speed, 1), joy_steer=round(joy_steer, 1), mode=mode,
+                intervention=f"{iv.get('layer')}: {iv.get('reason')}" if isinstance(iv, dict) else None,
+                estop=bool(tel.get("estop", False)))
+            self._steps_f.write(json.dumps(asdict(step)) + "\n")
+            self._steps_f.flush()                     # a battery cut loses at most one step
+            ep.steps += 1
+        if ep.steps % 50 == 0:
+            self._write_meta()
+        return True
+
+    def _save_frame(self, cam, name: str, n: int, width: int, d: Path) -> tuple[str | None, int | None]:
+        """Encode the newest frame if it is new since the last step (stale frames are not repeated)."""
+        if cam is None:
+            return None, None
+        if getattr(cam, "on_demand", False):
+            cam._demand_t = time.monotonic()          # keep an on-demand camera streaming
+        seq, frame = cam.frame_with_seq()
+        if frame is None or seq == self._last_seq[name]:
+            return None, seq if frame is not None else None
+        self._last_seq[name] = seq
+        import cv2                                    # lazy: keeps the module importable anywhere
+        h, w = frame.shape[:2]
+        if w != width:
+            frame = cv2.resize(frame, (width, int(round(h * width / w))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            return None, seq
+        rel = f"{name}/{n:06d}.jpg"
+        tmp = d / (rel + ".tmp")
+        tmp.write_bytes(buf.tobytes())
+        os.replace(tmp, d / rel)
+        return rel, seq
+
+    def _write_meta(self, ep: Episode | None = None, d: Path | None = None) -> None:
+        with self.lock:
+            ep = ep or self.episode
+            d = d or self.dir
+            if ep is None or d is None:
+                return
+            data = json.dumps(asdict(ep), indent=2)
+        tmp = d / "episode.json.tmp"
+        tmp.write_text(data, encoding="utf-8")
+        os.replace(tmp, d / "episode.json")
+
+
+def list_episodes(base_dir: Path | str = TELEOP_DIR) -> list[dict]:
+    """Saved episodes, newest first (for the app and for dataset QA)."""
+    out = []
+    for meta in sorted(Path(base_dir).glob("*/episode.json"), reverse=True):
+        try:
+            out.append(json.loads(meta.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return out

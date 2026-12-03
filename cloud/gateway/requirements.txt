@@ -1,0 +1,5 @@
+# RouteGuard gateway (Azure App Service, Python 3.11 Linux). Installed by Oryx during zip deploy.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+gunicorn>=21.2
+requests>=2.31

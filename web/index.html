@@ -135,6 +135,42 @@
       </div>
 
       <h2 class="section-title">Autopilot</h2>
+      <div class="card rg-card" id="rg-card" hidden>
+        <h3><svg><use href="#i-route"/></svg>RouteGuard mission <span class="rg-badge" id="rg-state">IDLE</span></h3>
+        <p class="muted rg-status" id="rg-status">No mission running.</p>
+        <div class="row"><span>Decision mode</span>
+          <div class="segmented rg-modes" id="rg-modes">
+            <button data-m="A" title="Local rules, offline">A · rules</button>
+            <button data-m="B" title="Azure OpenAI via the gateway">B · AI API</button>
+            <button data-m="C" title="Fusion MLP on Azure ML via the gateway">C · fusion</button>
+          </div>
+        </div>
+        <div class="row"><span>Target</span><select data-setting="rg_target_station" id="rg-target"><option value="station_b">Station B</option><option value="station_a">Station A</option></select></div>
+        <div class="btn-row rg-actions">
+          <button class="btn primary" id="rg-start"><svg><use href="#i-play"/></svg>Start mission</button>
+          <button class="btn danger" id="rg-stop"><svg><use href="#i-pause"/></svg>Stop mission</button>
+        </div>
+        <div class="rg-checks" id="rg-checks"></div>
+        <div class="cols rg-cols">
+          <div>
+            <h4 class="rg-h">Confirmed tracks</h4>
+            <ul class="plist" id="rg-tracks"><li class="muted">None</li></ul>
+          </div>
+          <div>
+            <h4 class="rg-h">Last decision</h4>
+            <div class="rg-decision" id="rg-decision"><span class="muted">No decision yet</span></div>
+          </div>
+        </div>
+        <p class="hint rg-meta" id="rg-meta"></p>
+        <details class="vla-opts">
+          <summary>Mission settings</summary>
+          <div class="row"><span>Route speed (%)</span><select data-setting="rg_route_speed"><option>10</option><option>15</option><option>20</option><option>25</option></select></div>
+          <div class="row"><span>IMX500 model (restart to apply)</span><select data-setting="rg_detector"><option value="stock">Stock SSD (COCO)</option><option value="routeguard">RouteGuard YOLO</option></select></div>
+          <label class="field">Gateway URL (modes B and C)<input type="text" data-setting="rg_gateway_url" placeholder="https://&lt;app&gt;.azurewebsites.net" autocomplete="off"></label>
+          <label class="field">Device token <small id="rg-token-state"></small><input type="password" id="rg-token" placeholder="paste to set, leave empty and save to remove" autocomplete="off"></label>
+          <button class="btn ghost" id="rg-token-save">Save token</button>
+        </details>
+      </div>
       <div class="card vla-card" id="vla-card">
         <h3><svg><use href="#i-ai"/></svg>VLA pilot <span class="vla-state" id="vla-state">idle</span></h3>
         <p class="muted vla-sub">Tell the car what to do. A vision-language-action model looks through the camera about once a second and drives in short steps, with every safety layer still on top.</p>
@@ -414,7 +450,7 @@
           <label class="field">Azure OpenAI endpoint
             <input id="aoai-endpoint" placeholder="https://your-resource.openai.azure.com/"></label>
           <label class="field">Deployment name
-            <input id="aoai-deployment" placeholder="picar-brain"></label>
+            <input id="aoai-deployment" placeholder="picar-vla"></label>
           <div class="row"><span>Reasoning effort (lower = faster replies)</span>
             <select id="aoai-effort"><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>default</option></select></div>
           <div class="btn-row"><button class="btn primary" id="brain-save">Save brain</button>

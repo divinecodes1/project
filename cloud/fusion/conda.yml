@@ -1,0 +1,12 @@
+# Scoring environment for cloud/fusion/score.py (CPU only).
+name: routeguard-fusion
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      - torch
+      - numpy
+      - azureml-inference-server-http

@@ -168,7 +168,7 @@ class PilotTests(PilotBase):
         self.assertTrue(wait_for(lambda: self.pilot.steps))     # first chunk loaded and driving
         self.hw.dist = 10
         self.brain.tick(time.monotonic())                      # collision guard intervenes
-        self.assertTrue(wait_for(lambda: any("SAFETY OVERRIDES" in t for t, _ in model.calls)))
+        self.assertTrue(wait_for(lambda: any("Safety system interventions" in t for t, _ in model.calls)))
 
     def test_model_errors_give_up(self):
         self.use(FakeModel([VLAError("HTTP 500")]))

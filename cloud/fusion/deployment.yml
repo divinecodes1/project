@@ -1,0 +1,19 @@
+# One CPU instance (an MLP needs no GPU). Billed per hour while it exists, even when idle.
+# code_configuration.code and model.path are overridden by deploy_endpoint.sh with a staged
+# folder (score.py + the shared contract) and the trained model folder (model.pt + meta.json).
+$schema: https://azuremlschemas.azureedge.net/latest/managedOnlineDeployment.schema.json
+name: blue
+endpoint_name: routeguard-fusion
+model:
+  path: ../../models/fusion
+code_configuration:
+  code: .
+  scoring_script: score.py
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:latest
+  conda_file: conda.yml
+instance_type: Standard_DS2_v2      # smallest SKU that reliably serves; Standard_F2s_v2 also works
+instance_count: 1
+request_settings:
+  request_timeout_ms: 3000
+  max_concurrent_requests_per_instance: 2

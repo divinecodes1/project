@@ -7,6 +7,7 @@ import math
 import threading
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ class Settings:
     # ---- AI brain (Driver agent)
     ai_brain: str = "auto"       # auto | claude | azure | offline
     azure_openai_endpoint: str = ""      # https://<resource>.openai.azure.com/
-    azure_openai_deployment: str = ""    # deployment name, e.g. "picar-brain"
+    azure_openai_deployment: str = ""    # deployment name, e.g. "picar-vla"
     azure_brain_effort: str = "none"     # reasoning effort: none | minimal | low | medium | default
     # ---- VLA pilot (vision-language-action driving)
     vla_backend: str = "auto"    # auto (Claude if a key is set, else Azure OpenAI) | azure | claude
@@ -84,6 +85,12 @@ class Settings:
     # ---- Scout agent
     scout_minutes: int = 3       # how long an exploration mission lasts
     scout_interval: int = 15     # seconds between observations
+    # ---- RouteGuard course project (docs/ROUTEGUARD.md)
+    rg_decision_mode: str = "A"          # A local rules (offline) | B Azure OpenAI | C fusion MLP (via the gateway)
+    rg_gateway_url: str = ""             # https://<app>.azurewebsites.net (modes B/C); http only for localhost
+    rg_target_station: str = "station_b"
+    rg_detector: str = "stock"           # IMX500 network: stock (SSD, COCO) | routeguard (models/routeguard, restart to apply)
+    rg_route_speed: int = 15             # % line-following speed during a mission (proposal section 9)
 
     LIMITS = {
         "max_speed": (0, 100), "auto_speed": (0, 100), "line_speed": (0, 100),
@@ -95,6 +102,7 @@ class Settings:
         "sim_lat": (-90.0, 90.0), "sim_lon": (-180.0, 180.0),
         "rear_red_gain": (0.5, 4.0), "rear_blue_gain": (0.5, 4.0),
         "vla_speed": (10, 60), "vla_minutes": (1, 15),
+        "rg_route_speed": (5, 25),     # 25 % = the fastest speed the stopping distance is measured at
     }
     CHOICES = {
         "gps_source": ("auto", "phone", "serial", "sim"),
@@ -103,7 +111,19 @@ class Settings:
         "ai_brain": ("auto", "claude", "azure", "offline"),
         "azure_brain_effort": ("none", "minimal", "low", "medium", "default"),
         "vla_backend": ("auto", "azure", "claude"),
+        "rg_decision_mode": ("A", "B", "C"),
+        "rg_target_station": ("station_a", "station_b"),
+        "rg_detector": ("stock", "routeguard"),
     }
+
+
+def gateway_url_ok(url: str) -> bool:
+    """The device token travels in the Authorization header: HTTPS only, plain HTTP just for a
+    gateway on this machine (tests, local development)."""
+    u = urlsplit(url)
+    if u.scheme == "https":
+        return bool(u.hostname)
+    return u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")
 
 
 class SettingsStore:
@@ -175,6 +195,10 @@ class SettingsStore:
             if key in ("azure_vision_endpoint", "azure_openai_endpoint"):
                 value = value.strip()
                 if value and not value.startswith("https://"):
+                    continue
+            if key == "rg_gateway_url":
+                value = value.strip().rstrip("/")
+                if value and not gateway_url_ok(value):
                     continue
             if key == "azure_region":
                 value = value.strip().lower().replace(" ", "")

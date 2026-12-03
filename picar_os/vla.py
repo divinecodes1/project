@@ -227,6 +227,8 @@ class AzureVLA:
             break
         if not r.ok:
             hint = {401: "key rejected", 404: "deployment not found", 429: "rate limit - slow down"}.get(r.status_code, "")
+            if r.status_code == 400 and "content_filter" in r.text:
+                hint = "prompt blocked by the Azure content filter"
             raise VLAError(f"Azure OpenAI HTTP {r.status_code} {hint}".strip())
         choice = r.json()["choices"][0]
         if choice.get("finish_reason") == "content_filter":
@@ -445,7 +447,10 @@ class VLAPilot:
         if not jpeg:
             lines.append("The camera is unavailable: there is no image this step.")
         if overrides:
-            lines.append("SAFETY OVERRIDES since your last decision: " + "; ".join(overrides) + ".")
+            # Plain wording on purpose: the all-caps "SAFETY OVERRIDES ..." phrasing tripped Azure
+            # OpenAI's jailbreak shield (HTTP 400 content_filter) on most requests.
+            lines.append("Safety system interventions since your last decision: " + "; ".join(overrides)
+                         + ". Plan around them.")
         if t.get("battery_low"):
             lines.append(f"Battery low ({t.get('battery_soc')}%).")
         hist = list(self.steps)[-HISTORY:]
