@@ -42,6 +42,14 @@ WARMUP_S = 90.0           # no plug-in detection right after start: boot/model-l
                           # recovers by >STEP_V and looked like a charger (false alarm 2026-11-12)
 CONFIRM_S = 360.0         # a real charger must make the voltage rise over this window...
 CONFIRM_SLOPE = 1.0       # ...by at least this many mV/min (below the CV region), else false alarm
+# A load that switches off looks exactly like a charger: the Pi 5 alone swings ~3-10 W (about 1 A
+# from the pack, ~0.1 V across its internal resistance - more than STEP_V), and the speaker amp
+# sags the pack while talking. False "Charger connected" seen when the thermal governor paused
+# object detection and after long spoken replies (2026-12-03). So steps only count when no known
+# load (motors, speech, CPU) changed recently, and slow rises only once post-load relaxation is over.
+QUIET_S = 30.0            # no load change for this long before a voltage step may mean (un)plugging
+RELAX_S = 600.0           # no load change for this long before a slow rise may mean charging
+CPU_STEP = 0.15           # change in CPU busy fraction (0..1, all cores) that counts as a load change
 SAMPLE_S = 1.0
 
 
@@ -91,8 +99,13 @@ class BatteryMonitor:
         self.charging = False
         self.sag_per_pct = 0.004                 # V per % motor speed, learned
         self.charge_offset = CHARGE_IR_OFFSET    # V, learned from the plug-in step
+        self.confirmed = False                   # charging proven by a real voltage rise (or near full)
+        self.busy_fn = lambda: False             # True while a known non-motor load runs (speech)
+        self._load_t = -1e9                      # last time a known load started, stopped or changed
+        self.cpu: collections.deque[tuple[float, float]] = collections.deque(maxlen=40)   # (t, busy 0..1)
+        self._cpu_prev: tuple[int, int] | None = None
         self._v_idle: float | None = None
-        self._move_t = -99.0
+        self._move_t = -1e9
         self._move_start: float | None = None
         self._zero = 0
         self._t_first: float | None = None       # time of the first valid reading (warm-up)
@@ -119,14 +132,52 @@ class BatteryMonitor:
     def _run(self) -> None:
         while self._running:
             try:
-                self.sample(time.monotonic(), self.hw.battery(), abs(float(self.speed_fn() or 0)))
+                busy = False
+                try:
+                    busy = bool(self.busy_fn())
+                except Exception:  # noqa: BLE001
+                    pass
+                self.sample(time.monotonic(), self.hw.battery(), abs(float(self.speed_fn() or 0)),
+                            cpu=self._read_cpu(), busy=busy)
             except Exception:  # noqa: BLE001
                 log.exception("battery sample failed")
             time.sleep(SAMPLE_S)
 
+    def _read_cpu(self) -> float | None:
+        """CPU busy fraction (0..1, all cores) since the last call, from /proc/stat. None off Linux."""
+        try:
+            with open("/proc/stat", encoding="ascii") as f:
+                vals = [int(x) for x in f.readline().split()[1:]]
+        except (OSError, ValueError):
+            return None
+        idle, total = vals[3] + (vals[4] if len(vals) > 4 else 0), sum(vals)
+        prev, self._cpu_prev = self._cpu_prev, (idle, total)
+        if prev is None or total <= prev[1]:
+            return None
+        return 1.0 - (idle - prev[0]) / (total - prev[1])
+
+    def _track_load(self, now: float, cpu: float | None, busy: bool) -> None:
+        """Remember when a known load last changed: speech, or a sustained CPU step."""
+        if busy:
+            self._load_t = now
+        if cpu is None:
+            return
+        self.cpu.append((now, cpu))
+        recent = [c for t, c in self.cpu if now - t <= 5]
+        before = [c for t, c in self.cpu if 10 <= now - t <= 25]
+        if len(recent) >= 3 and len(before) >= 5 and \
+                abs(statistics.median(recent) - statistics.median(before)) >= CPU_STEP:
+            self._load_t = now
+
+    def quiet_for(self, now: float) -> float:
+        """Seconds since the motors moved or a known load changed."""
+        return now - max(self._move_t, self._load_t)
+
     # ------------------------------------------------------------- core
-    def sample(self, now: float, v: float | None, speed: float) -> None:
-        """Process one voltage reading. Public so tests can drive it."""
+    def sample(self, now: float, v: float | None, speed: float, cpu: float | None = None,
+               busy: bool = False) -> None:
+        """Process one voltage reading. Public so tests can drive it.
+        cpu: CPU busy fraction 0..1 (None = unknown); busy: a non-motor load such as speech is on."""
         with self.lock:
             if v is None:
                 return
@@ -147,6 +198,7 @@ class BatteryMonitor:
                 self.on_event("Battery power is on.")
             self._zero = 0
             self.measured = v
+            self._track_load(now, cpu, busy)
             if self._t_first is None:
                 self._t_first = now
             if not self._warm and now - self._t_first >= WARMUP_S:
@@ -207,17 +259,22 @@ class BatteryMonitor:
         slope_mv = slope * 1000 if slope is not None and span >= 120 else None
         self.slope_mv = slope_mv
 
+        quiet = self.quiet_for(now)
+        step_up = delta >= STEP_V and quiet > QUIET_S
+        step_down = delta <= -STEP_V and quiet > QUIET_S
         if not self.charging:
-            if settled and self._warm and (delta >= STEP_V or (slope_mv is not None and slope_mv >= CHARGE_SLOPE)):
-                v_before = statistics.median(before) if delta >= STEP_V else None
-                if delta >= STEP_V:
+            rising = slope_mv is not None and slope_mv >= CHARGE_SLOPE and quiet >= RELAX_S
+            if settled and self._warm and (step_up or rising):
+                v_before = statistics.median(before) if step_up else None
+                if step_up:
                     # the jump *is* the charger's IR offset: learn it (smoothed across sessions)
                     self.charge_offset = round(0.5 * self.charge_offset + 0.5 * min(0.2, max(0.03, delta)), 3)
                 self._set_charging(True, now, v_before)
         else:
-            if delta <= -STEP_V or (slope_mv is not None and slope_mv <= -2.0 and self.state != "full"):
-                v_before = statistics.median(before) if delta <= -STEP_V else None
-                if delta <= -STEP_V and self.state != "full":
+            falling = slope_mv is not None and slope_mv <= -2.0 and self.state != "full" and quiet >= 180
+            if step_down or falling:
+                v_before = statistics.median(before) if step_down else None
+                if step_down and self.state != "full":
                     # the unplug drop is a second measurement of the same IR offset
                     self.charge_offset = round(0.5 * self.charge_offset + 0.5 * min(0.2, max(0.03, -delta)), 3)
                 self._set_charging(False, now, v_before)
@@ -225,6 +282,7 @@ class BatteryMonitor:
                 self._full_since = self._full_since or now
                 if now - self._full_since > 120 and self.state != "full":
                     self.state = "full"
+                    self.confirmed = True
                     self.on_event("Fully charged! You can unplug me now - leaving it plugged in for hours "
                                   "isn't good for the battery.", say=True)
             else:
@@ -235,17 +293,22 @@ class BatteryMonitor:
         """Below the constant-voltage region a real charger always makes the voltage climb.
         If it hasn't for CONFIRM_S, the 'plug-in' was a load change - revert, or the state
         would stay stuck at charging (an idle pack discharges too slowly to trip the unplug test)."""
-        if not self.session or now - self.session.get("_t0", now) < CONFIRM_S:
+        if self.confirmed or not self.session or now - self.session.get("_t0", now) < CONFIRM_S:
             return
         if (self.voltage or 0) >= FULL_V - 0.15:
+            self.confirmed = True                   # constant-voltage region: only a charger gets here
             return
         window = [(t, v) for t, v in rest if now - t <= CONFIRM_S]
         if len(window) < 2 or window[-1][0] - window[0][0] < 0.8 * CONFIRM_S:
             return
         slope = slope_per_min(window)
-        if slope is None or slope * 1000 >= CONFIRM_SLOPE:
+        if slope is None:
+            return
+        if slope * 1000 >= CONFIRM_SLOPE:
+            self.confirmed = True                   # the voltage really climbs: a charger
             return
         self.charging = False
+        self.confirmed = False
         self.state = "discharging"
         self.sessions = max(0, self.sessions - 1)
         self.session = None
@@ -262,6 +325,7 @@ class BatteryMonitor:
             rest_v = v_before if v_before is not None else (self.voltage or 0) - self.charge_offset
             start_soc = soc_from_voltage(rest_v) if rest_v > 0 else (self.soc or 0)
             self.charging = True
+            self.confirmed = (self.voltage or 0) >= FULL_V - 0.15
             self.state = "charging"
             self.sessions += 1
             self.session = {"start": time.time(), "start_soc": round(start_soc, 1), "_t0": now}
@@ -277,6 +341,7 @@ class BatteryMonitor:
             charging_v = v_before if v_before is not None else (self.voltage or 0)
             end_soc = 100.0 if was_full else soc_from_voltage(charging_v - self.charge_offset)
             self.charging = False
+            self.confirmed = False
             self.state = "discharging"
             self._full_since = None
             if self.session:
@@ -293,7 +358,7 @@ class BatteryMonitor:
         if self.soc is None:
             return
         cfg = self.store.s
-        if self.charging:
+        if self.on_charger:
             if self.soc >= 80 and "80" not in self._announced:
                 self._announced.add("80")
                 self.on_event("Battery at 80 percent.", say=True)
@@ -347,13 +412,18 @@ class BatteryMonitor:
                 "basis": basis}
 
     @property
+    def on_charger(self) -> bool:
+        """Charging, and proven by the voltage: only then may battery protection relax."""
+        return self.charging and self.confirmed
+
+    @property
     def critical(self) -> bool:
-        return (not self.charging and self.soc is not None
+        return (not self.on_charger and self.soc is not None
                 and self.soc <= self.store.s.critical_battery_pct)
 
     @property
     def low(self) -> bool:
-        return not self.charging and self.soc is not None and self.soc <= self.store.s.low_battery_pct
+        return not self.on_charger and self.soc is not None and self.soc <= self.store.s.low_battery_pct
 
     def status(self) -> dict:
         """Cached once per sample (1 Hz) so the 20 Hz control loop stays cheap."""
@@ -367,6 +437,7 @@ class BatteryMonitor:
         out = {
             "state": self.state,
             "charging": self.charging,
+            "charge_confirmed": self.on_charger,
             "voltage": round(self.voltage, 2) if self.voltage else None,
             "measured": round(self.measured, 2) if self.measured else None,
             "soc": round(self.soc) if self.soc is not None else None,

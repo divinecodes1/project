@@ -473,8 +473,9 @@ class Brain:
         cfg = self.store.s
         mode = self.mode
         charging = power.get("charging")
-        # automatic charge mode: only from manual, when nobody is driving
-        if charging and cfg.auto_charge_mode and not self._charge_auto_done and mode.name == "manual" \
+        # automatic charge mode: only from manual, when nobody is driving, and only once the voltage
+        # has proven a charger - a false detection must not pause the car (or switch protection off)
+        if charging and power.get("charge_confirmed", True) and cfg.auto_charge_mode and not self._charge_auto_done and mode.name == "manual" \
                 and not self.estop and now - self.manual_time > 3.0:
             self.set_mode("charge")
             self._charge_auto = True

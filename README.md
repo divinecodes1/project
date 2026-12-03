@@ -90,18 +90,18 @@ Azure for Students **can't pay for Claude**: Microsoft requires a pay-as-you-go 
 | Azure AI **Vision** (Image Analysis 4.0) | Scene captions, details, objects, reading signs (OCR) for "what do you see", "read the sign" and the Scout | On-car SSD-MobileNet object list |
 | Azure **Maps** | Search places and addresses near the car, and walking routes along real paths (Route Directions 2025-01-01, `travelMode: walking`), thinned into ~8 m waypoints | Saved places and straight-line waypoints |
 
-**What is provisioned** (first set up on 2026-11-11 with `az`; the model deployment has changed since, subscription "Azure for Students", region policy allows only francecentral, swedencentral, spaincentral, austriaeast and uaenorth):
+**What is provisioned** (re-created on 2026-12-03 with `az`, after the 2026-11-11 resources had been deleted; subscription "Azure for Students", region policy allows only francecentral, swedencentral, spaincentral, austriaeast and uaenorth):
 
 | Resource | Name | Region / SKU |
 |---|---|---|
-| Resource group | `picar-rg` | France Central |
-| Azure AI services (Speech, Vision, OpenAI) | `picar-ai-d5bfd6` | France Central, S0 |
+| Resource group | `rg-picar-os` | France Central |
+| Azure AI services (Speech, Vision, OpenAI) | `picar-os-ai-042c` | France Central, S0 |
 | Model deployment (Driver, VLA pilot, RouteGuard mode B) | `picar-vla` = `gpt-6.1-terra` | 100K tokens/min. The only deployment: the earlier `picar-brain` (`gpt-5.4-mini`) was deleted, so there is no second Azure model to fall back to |
-| Azure Maps | `picar-maps-d5bfd6` | Global, Gen2 |
+| Azure Maps | **not provisioned** | Creating it needs the Maps terms accepted (`az maps account create -n <name> -g rg-picar-os --sku G2 --kind Gen2 --accept-tos`); until then place search and walking routes use the offline fallback |
 
-Every service has been tested live: speech synthesis, scene captioning, place search, and a tool-calling conversation (the brain called `look` and `charging` by itself, with about 1 second per reply). That conversation test ran on the earlier `gpt-5.4-mini` deployment.
+Tested live on 2026-12-03 through PiCar OS's own clients: speech synthesis and recognition, scene captioning, the VLA pilot and a driver tool call on `picar-vla`. Place search was tested only on the earlier, deleted Maps account.
 
-**Costs:** everything is pay-per-use from the student credit. Watch it at [portal.azure.com](https://portal.azure.com) › Cost Management. Cost-saving switches: *AI brain* → Offline, *Speak with the Azure voice* off, *Describe scenes with Azure Vision* off. To delete everything: `az group delete -n picar-rg`. PiCar then falls back to its offline agents.
+**Costs:** everything is pay-per-use from the student credit. Watch it at [portal.azure.com](https://portal.azure.com) › Cost Management. Cost-saving switches: *AI brain* → Offline, *Speak with the Azure voice* off, *Describe scenes with Azure Vision* off. To delete everything: `az group delete -n rg-picar-os`. PiCar then falls back to its offline agents.
 
 **Manual setup for a different subscription (about 10 minutes):** Garage › **Cloud** has step-by-step instructions.
 1. In [portal.azure.com](https://portal.azure.com) create an **Azure AI services** resource in **East US** (captions need a supported region). Copy KEY 1, the Endpoint and the Region.

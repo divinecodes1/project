@@ -857,6 +857,7 @@ def main(argv: list[str] | None = None) -> None:
                                                                  else "battery_history.json"))
     brain = Brain(hw, cam, store, perception, gps, mission, speech, power=power, places=places)
     power.speed_fn = lambda: brain.telemetry.get("speed", 0)
+    power.busy_fn = speech.busy             # the speaker amp sags the pack: not a charger when it stops
     power.on_event = brain.battery_event
     routeguard = RouteGuard(store, CameraDetections(cam), sonar_ok=lambda: bool(getattr(hw, "sonar_ok", True)),
                             line_calibrated=lambda: [float(v) for v in hw.line_reference] != DEFAULT_LINE_REF,
