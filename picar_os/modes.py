@@ -407,7 +407,9 @@ class VLAMode(Mode):
         self.schedule = sched              # one assignment: the brain thread never sees half a chunk
 
     def hold(self, note: str) -> None:
+        """The model failed: stop now instead of playing out the rest of a stale plan."""
         self.note = note
+        self.schedule = []
 
     def current(self, now: float) -> tuple[float, float] | None:
         for t_end, speed, steer in self.schedule:

@@ -291,3 +291,15 @@ class FusionMappingHardeningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_vla_hold_stops_immediately():
+    """A model error must not let the rest of the previous action chunk keep driving."""
+    from types import SimpleNamespace
+    from picar_os.modes import VLAMode
+    mode = VLAMode()
+    mode.enter(0.0)
+    mode.load(SimpleNamespace(actions=[(30, 0, 3.0)], pan=0, tilt=-10, thought="go"), 0.0)
+    assert mode.current(1.0) == (30, 0)
+    mode.hold("model error: timeout")
+    assert mode.current(1.0) is None and mode.remaining(1.0) == 0.0
