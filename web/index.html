@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#07090c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>PiCar OS</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- ======================= icon sprite (stroke icons, 24x24) ======================= -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-joystick" viewBox="0 0 24 24"><circle cx="12" cy="7" r="3"/><path d="M12 10v5M6 15h12a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2z"/></symbol>
+    <symbol id="i-autopilot" viewBox="0 0 24 24"><path d="M5 17h14l-1.6-5.2A2 2 0 0 0 15.5 10h-7a2 2 0 0 0-1.9 1.8z"/><circle cx="7.5" cy="17.5" r="1.5"/><circle cx="16.5" cy="17.5" r="1.5"/><path d="M12 3v3M7 5l1.2 1.8M17 5l-1.2 1.8"/></symbol>
+    <symbol id="i-ai" viewBox="0 0 24 24"><path d="M12 3l1.8 4.6L18.5 9.4l-4.7 1.8L12 16l-1.8-4.8L5.5 9.4l4.7-1.8z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/></symbol>
+    <symbol id="i-garage" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h8.5a3.5 3.5 0 0 0 0-7h-9a3.5 3.5 0 0 1 0-7H16"/></symbol>
+    <symbol id="i-lanes" viewBox="0 0 24 24"><path d="M6 21L9 3M18 21L15 3M12 4v3M12 10v3M12 16v4"/></symbol>
+    <symbol id="i-face" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="11" r="3"/><path d="M7.5 18a5 5 0 0 1 9 0"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
+    <symbol id="i-nav" viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8z"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+    <symbol id="i-horn" viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+    <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s7-6.2 7-11.5A7 7 0 0 0 5 9.5C5 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 4h3v16H7zM14 4h3v16h-3z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-gps" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+    <symbol id="i-battery" viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.4-8 9-4.6-.6-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-car" viewBox="0 0 24 24"><path d="M5 16h14l-1.5-6.2A2 2 0 0 0 15.6 8H8.4a2 2 0 0 0-1.9 1.8z"/><circle cx="7.5" cy="16.5" r="1.8"/><circle cx="16.5" cy="16.5" r="1.8"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M16 9a4 4 0 0 1 0 6"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3.5M4 4v4h4M4 13a8 8 0 0 0 14.9 3.5M20 20v-4h-4"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-7 9 7M5 10v10h14V10"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a5 5 0 0 1-.9-9.9A6 6 0 0 1 17.6 9 4.5 4.5 0 0 1 17.5 18z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+    <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M3 19a6 6 0 0 1 12 0M14.5 19a4.5 4.5 0 0 1 7-3.7"/></symbol>
+    <symbol id="i-rear" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="11" rx="3"/><circle cx="12" cy="8.5" r="2.5"/><path d="M12 14v7M8.5 17.5L12 21l3.5-3.5"/></symbol>
+    <symbol id="i-locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <!-- ============================== TOP BAR ============================== -->
+  <header class="topbar">
+    <div class="brand"><img src="icon.svg" alt=""><span>PiCar<b>OS</b></span></div>
+    <div id="ap-pill" class="ap-pill"><span class="dot"></span><span id="ap-text">Manual</span></div>
+    <div class="status-icons">
+      <span class="si" id="si-conn" title="Connection"><svg><use href="#i-wifi"/></svg></span>
+      <span class="si" id="si-gps" title="GPS"><svg><use href="#i-gps"/></svg></span>
+      <span class="si" id="si-ai" title="AI agent"><svg><use href="#i-ai"/></svg></span>
+      <button class="si batt" id="si-batt" title="Battery"><span id="batt-glyph"></span><b id="batt-v">—</b></button>
+    </div>
+    <button id="estop" class="estop" aria-label="Emergency stop"><svg><use href="#i-power"/></svg><span>STOP</span></button>
+  </header>
+
+  <main>
+    <!-- ============================== DRIVE ============================== -->
+    <section id="v-drive" class="view active">
+      <div class="stage" id="stage">
+        <img id="video" alt="Live camera">
+        <canvas id="ar"></canvas>
+        <div class="hud hud-top">
+          <div id="decision" class="decision"><svg><use href="#i-shield"/></svg><span>Ready</span></div>
+          <div id="rear-badge" class="rear-badge hidden"><svg><use href="#i-rear"/></svg><span>Rear camera</span></div>
+        </div>
+        <div class="hud hud-left">
+          <div class="readout"><b id="hud-speed">0</b><small>% SPEED</small></div>
+          <div class="readout"><b id="hud-dist">—</b><small>CM AHEAD</small></div>
+        </div>
+        <canvas id="mini-scene" class="mini-scene" width="240" height="240"></canvas>
+        <div class="hud hud-actions">
+          <button class="fab" id="btn-rear" title="Rear camera" hidden><svg><use href="#i-rear"/></svg></button>
+          <button class="fab" id="btn-ar" title="AR overlay"><svg><use href="#i-layers"/></svg></button>
+          <button class="fab" id="btn-photo" title="Photo"><svg><use href="#i-camera"/></svg></button>
+          <button class="fab" id="btn-horn" title="Horn"><svg><use href="#i-horn"/></svg></button>
+          <button class="fab" id="btn-center" title="Centre camera"><svg><use href="#i-crosshair"/></svg></button>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="pad-col">
+          <div class="pad" id="pad-drive"><div class="knob"></div></div>
+          <label>Drive</label>
+        </div>
+        <div class="mid-col">
+          <div class="speed-ctl">
+            <label>Max speed <b id="speed-val">50</b>%</label>
+            <input type="range" id="speed" min="10" max="100" step="5">
+          </div>
+          <button class="btn ghost talk" id="drive-talk" title="Talk to PiCar"><svg><use href="#i-mic"/></svg><span>Ask PiCar</span></button>
+          <button class="btn ghost" id="drive-explore"><svg><use href="#i-autopilot"/></svg><span>Autopilot</span></button>
+        </div>
+        <div class="pad-col">
+          <div class="pad pad-cam" id="pad-cam"><div class="knob"></div></div>
+          <label>Camera</label>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== AUTOPILOT ============================== -->
+    <section id="v-auto" class="view scroll">
+      <div class="scene-card">
+        <canvas id="scene"></canvas>
+        <div class="scene-hud">
+          <div class="decision big" id="decision-big"><svg><use href="#i-shield"/></svg><span>Ready</span></div>
+          <div class="scene-stats">
+            <div><small>Ahead</small><b id="st-dist">—</b></div>
+            <div><small>Stop dist</small><b id="st-stop">—</b></div>
+            <div><small>Closing</small><b id="st-close">—</b></div>
+            <div><small>Perception</small><b id="st-hz">—</b></div>
+          </div>
+        </div>
+      </div>
+
+      <h2 class="section-title">Autopilot</h2>
+      <div class="card vla-card" id="vla-card">
+        <h3><svg><use href="#i-ai"/></svg>VLA pilot <span class="vla-state" id="vla-state">idle</span></h3>
+        <p class="muted vla-sub">Tell the car what to do. A vision-language-action model looks through the camera about once a second and drives in short steps, with every safety layer still on top.</p>
+        <form class="vla-form" id="vla-form">
+          <input id="vla-input" type="text" maxlength="300" placeholder="e.g. drive to the door and stop in front of it" autocomplete="off">
+          <button class="btn primary" type="submit" id="vla-go"><svg><use href="#i-play"/></svg>Go</button>
+          <button class="btn danger" type="button" id="vla-stop" hidden><svg><use href="#i-pause"/></svg>Stop</button>
+        </form>
+        <div class="chips" id="vla-chips"></div>
+        <div class="vla-live" id="vla-live" hidden>
+          <div class="vla-thought" id="vla-thought">Looking…</div>
+          <div class="vla-meta" id="vla-meta"></div>
+        </div>
+        <ul class="elog vla-steps" id="vla-steps"></ul>
+        <details class="vla-opts">
+          <summary>Pilot settings</summary>
+          <div class="row"><span>Model</span><select data-setting="vla_backend"><option value="auto">Auto (Claude if a key is set, else Azure)</option><option value="azure">Azure OpenAI</option><option value="claude">Claude</option></select></div>
+          <div class="row"><span>Top speed</span><select data-setting="vla_speed"><option>15</option><option>20</option><option>25</option><option>30</option><option>40</option></select></div>
+          <div class="row"><span>Time limit (min)</span><select data-setting="vla_minutes"><option>1</option><option>2</option><option>3</option><option>5</option><option>10</option></select></div>
+          <div class="row"><span>Record episodes (frames + actions) for training</span><input type="checkbox" class="switch" data-setting="vla_record"></div>
+        </details>
+      </div>
+      <div id="mode-grid" class="mode-grid"></div>
+
+
+      <div class="cols">
+        <div class="card">
+          <h3><svg><use href="#i-eye"/></svg>What I see</h3>
+          <ul id="perception-list" class="plist"><li class="muted">Nothing detected</li></ul>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-shield"/></svg>Decisions</h3>
+          <ul id="decision-log" class="elog"></ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><svg><use href="#i-target"/></svg>Behaviour</h3>
+        <div class="row"><span>Colour to follow</span><select id="auto-color"></select></div>
+        <div class="row"><span>Obey stop signs &amp; yield to people</span><input type="checkbox" class="switch" data-setting="traffic_rules"></div>
+        <div class="row"><span>Narrate what I'm doing</span><input type="checkbox" class="switch" data-setting="narrate"></div>
+        <div class="row"><span>Object detection</span><input type="checkbox" class="switch" data-setting="object_detection"></div>
+      </div>
+    </section>
+
+    <!-- ============================== AI AGENT ============================== -->
+    <section id="v-agent" class="view agent-view">
+      <div class="agent-hero">
+        <div class="orb" id="orb"><i></i><i></i><i></i></div>
+        <div class="agent-meta">
+          <h2>PiCar AI</h2>
+          <p id="agent-state">Idle</p>
+          <p class="tiny" id="agent-model">—</p>
+        </div>
+        <button class="btn icon ghost" id="agent-settings-btn" title="AI settings"><svg><use href="#i-key"/></svg></button>
+      </div>
+
+      <div class="hint-card hidden" id="agent-hint"></div>
+
+      <details class="team" id="team">
+        <summary><svg><use href="#i-team"/></svg><span>Agent team</span><span class="team-dots" id="team-dots"></span></summary>
+        <div class="team-grid" id="team-grid"></div>
+      </details>
+
+      <div id="chat" class="chat"></div>
+
+      <div class="chips" id="quick"></div>
+      <form class="composer" id="composer" autocomplete="off">
+        <button type="button" class="mic" id="mic" title="Speak into this phone"><svg><use href="#i-mic"/></svg></button>
+        <button type="button" class="mic carmic" id="car-mic" title="Speak to the car's microphone (one sentence)"><svg><use href="#i-car"/></svg></button>
+        <input id="msg" placeholder="Ask or tell PiCar anything…" maxlength="500" enterkeyhint="send">
+        <button type="submit" class="send" title="Send"><svg><use href="#i-send"/></svg></button>
+      </form>
+
+      <dialog id="agent-dialog" class="sheet">
+        <form method="dialog" class="sheet-body">
+          <h3><svg><use href="#i-ai"/></svg>AI &amp; voice</h3>
+          <p class="muted small" id="key-status"></p>
+          <label class="field">Anthropic API key
+            <input id="api-key" type="password" placeholder="sk-ant-…" autocomplete="off">
+          </label>
+          <div class="btn-row">
+            <button type="button" class="btn primary" id="key-save">Save key</button>
+            <button type="button" class="btn danger" id="key-remove">Remove</button>
+          </div>
+          <p class="hint">Without a key PiCar understands simple commands offline. With a key it uses Claude to
+            see, reason and hold a conversation. The key is stored on the Pi only (data/secrets.json, mode 600).</p>
+          <div class="row"><span>Thinking effort</span>
+            <select data-setting="agent_effort"><option>low</option><option>medium</option><option>high</option></select></div>
+          <div class="row"><span>Always listen for "Hey car" (off = press Talk)</span><input type="checkbox" class="switch" data-setting="wake_word"></div>
+          <div class="row"><span>Speak through the car</span><input type="checkbox" class="switch" data-setting="speak_on_car"></div>
+          <div class="row"><span>Also speak on this phone</span><input type="checkbox" class="switch" id="phone-tts"></div>
+          <div class="row"><span>Voice</span>
+            <select data-setting="voice"><option value="piper">Neural (Piper)</option><option value="espeak">Robot (espeak)</option></select></div>
+          <h4>Memory</h4>
+          <ul id="memory-list" class="plist small"></ul>
+          <div class="btn-row">
+            <button type="button" class="btn" id="agent-reset"><svg><use href="#i-refresh"/></svg>New conversation</button>
+            <button type="button" class="btn danger" id="memory-clear"><svg><use href="#i-trash"/></svg>Forget memory</button>
+          </div>
+          <button class="btn wide">Done</button>
+        </form>
+      </dialog>
+    </section>
+
+    <!-- ============================== MAP ============================== -->
+    <section id="v-map" class="view map-view">
+      <div id="map"><div class="map-fallback" id="map-fallback">Loading map…</div></div>
+      <div class="map-panel">
+        <div class="gps-row">
+          <div class="gps-badge" id="gps-badge"><svg><use href="#i-gps"/></svg><span>No fix</span></div>
+          <div class="gps-detail" id="gps-detail">—</div>
+          <button class="btn icon ghost" id="map-center" title="Centre on car"><svg><use href="#i-locate"/></svg></button>
+        </div>
+        <div class="hint-card hidden" id="map-hint"></div>
+        <form class="map-search" id="map-search" autocomplete="off">
+          <svg><use href="#i-search"/></svg>
+          <input id="map-q" placeholder="Search a place or address (Azure Maps)" enterkeyhint="search">
+          <button class="btn" type="submit">Search</button>
+        </form>
+        <ul class="plist small" id="map-results"></ul>
+        <div class="row"><span>Share this phone's GPS</span><input type="checkbox" class="switch" id="share-gps"></div>
+        <div class="row"><span>Phone is mounted on the car (use compass)</span><input type="checkbox" class="switch" data-setting="phone_mounted"></div>
+        <div class="nav-status" id="nav-status"></div>
+        <div class="btn-row">
+          <button class="btn primary" id="mission-start"><svg><use href="#i-play"/></svg>Go</button>
+          <button class="btn" id="mission-stop"><svg><use href="#i-pause"/></svg>Stop</button>
+          <button class="btn" id="mission-clear"><svg><use href="#i-trash"/></svg>Clear</button>
+          <button class="btn" id="place-save"><svg><use href="#i-pin"/></svg>Save spot</button>
+        </div>
+        <p class="hint">Tap the map to add waypoints. GPS is accurate to a few metres, so navigate outdoors in open space.</p>
+        <h4>Waypoints</h4>
+        <ol id="wp-list" class="plist small"></ol>
+        <h4>Saved places</h4>
+        <ul id="place-list" class="plist small"></ul>
+      </div>
+    </section>
+
+    <!-- ============================== GARAGE ============================== -->
+    <section id="v-garage" class="view scroll">
+      <div class="segmented" id="garage-tabs">
+        <button data-g="cal" class="active">Calibrate</button>
+        <button data-g="power">Power</button>
+        <button data-g="settings">Settings</button>
+        <button data-g="cloud">Cloud</button>
+        <button data-g="sys">System</button>
+      </div>
+
+      <div class="gpane active" id="g-cal">
+        <div class="hint-card">Lift the car so the wheels are off the ground, then tap <b>Start</b>.
+          All servos move to 0°. Trim each one until it is straight, then <b>Save</b>.</div>
+        <button id="cal-start" class="btn primary wide">Start calibration</button>
+        <div class="card">
+          <h3>Servos</h3>
+          <div class="cal-row" data-servo="steer">
+            <span class="cal-name">Steering<small>wheels point straight ahead</small></span>
+            <button class="btn sq" data-d="-1">−</button><b class="cal-val">0.0°</b><button class="btn sq" data-d="1">+</button>
+            <button class="btn save">Save</button>
+          </div>
+          <div class="cal-row" data-servo="pan">
+            <span class="cal-name">Camera pan<small>camera faces forward</small></span>
+            <button class="btn sq" data-d="-1">−</button><b class="cal-val">0.0°</b><button class="btn sq" data-d="1">+</button>
+            <button class="btn save">Save</button>
+          </div>
+          <div class="cal-row" data-servo="tilt">
+            <span class="cal-name">Camera tilt<small>camera is level</small></span>
+            <button class="btn sq" data-d="-1">−</button><b class="cal-val">0.0°</b><button class="btn sq" data-d="1">+</button>
+            <button class="btn save">Save</button>
+          </div>
+          <p class="hint">Each tap moves 0.4°. Needing more than ±20° means the servo arm should be re-seated
+            (run <code>servo_zeroing.py</code>).</p>
+        </div>
+        <div class="card">
+          <h3>Motors</h3>
+          <p class="hint">Lift the car so the wheels hang free, then tap <b>Test</b>: both wheels should spin <b>forward</b> for 2 s. If one spins backwards,
+            tap its <b>Reverse</b> button (saved immediately) and test again.</p>
+          <div class="btn-row">
+            <button id="cal-motor-test" class="btn primary"><svg><use href="#i-play"/></svg>Test</button>
+            <button class="btn" data-motor="1">Reverse left <small id="m1">(1)</small></button>
+            <button class="btn" data-motor="2">Reverse right <small id="m2">(1)</small></button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Floor sensors</h3>
+          <p class="hint">Line following: sensors over the light floor → <b>Floor</b>, over black tape → <b>Line</b>.
+            Edge guard: set the car on the darkest surface it should drive on (black road, dark rug) → <b>Dark</b>,
+            then hold it in the air → <b>Air</b>. Then <b>Save</b>.</p>
+          <div class="btn-row">
+            <button class="btn" data-sample="floor">Floor</button>
+            <button class="btn" data-sample="line">Line</button>
+            <button class="btn" data-sample="dark">Dark</button>
+            <button class="btn" data-sample="air">Air</button>
+            <button class="btn primary" id="gs-save">Save</button>
+          </div>
+          <table class="kv" id="gs-table"></table>
+        </div>
+      </div>
+
+      <div class="gpane" id="g-power">
+        <div class="card power-hero">
+          <div class="ring" id="pw-ring">
+            <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="52"/><circle class="arc" id="pw-arc" cx="60" cy="60" r="52"/></svg>
+            <div class="ring-label"><b id="pw-soc">—</b><span id="pw-state">—</span></div>
+          </div>
+          <div class="power-stats">
+            <div><small id="pw-eta-label">Time left</small><b id="pw-eta">—</b></div>
+            <div><small>Voltage</small><b id="pw-volt">—</b></div>
+            <div><small>Rate</small><b id="pw-rate">—</b></div>
+            <div><small>Charge sessions</small><b id="pw-sessions">—</b></div>
+          </div>
+        </div>
+        <div class="btn-row power-actions">
+          <button class="btn primary" id="pw-charge-mode"><svg><use href="#i-plug"/></svg><span>Charge mode</span></button>
+          <button class="btn" id="pw-return"><svg><use href="#i-home"/></svg>Return to charger</button>
+          <button class="btn hidden" id="pw-sim"><svg><use href="#i-bolt"/></svg><span>Plug in (sim)</span></button>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-battery"/></svg>Charge history <span class="seg-mini" id="pw-range"><button data-h="2" class="active">2 h</button><button data-h="24">24 h</button></span></h3>
+          <canvas id="pw-chart" class="pw-chart"></canvas>
+          <p class="hint" id="pw-chart-note"></p>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-shield"/></svg>Battery care</h3>
+          <div class="set-row"><label>Low-battery warning</label><b id="pw-low-v">20%</b>
+            <input type="range" min="5" max="60" step="1" data-setting="low_battery_pct"></div>
+          <div class="set-row"><label>Critical level (autopilot off, speed limited)</label><b id="pw-crit-v">8%</b>
+            <input type="range" min="3" max="30" step="1" data-setting="critical_battery_pct"></div>
+          <div class="row"><span>Charge mode automatically when plugged in</span><input type="checkbox" class="switch" data-setting="auto_charge_mode"></div>
+          <div class="row"><span>At critical level, drive to the place "charger" (GPS)</span><input type="checkbox" class="switch" data-setting="auto_return_home"></div>
+          <table class="kv" id="pw-health"></table>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-plug"/></svg>How to charge</h3>
+          <ol class="howto">
+            <li>Plug a <b>5 V / 3 A USB-C</b> charger into the USB-C port on the Robot HAT.</li>
+            <li>The <b>red</b> charge LED lights up. PiCar notices the charge within about a minute and switches to charge mode.</li>
+            <li>It works with the power switch on or off. With it on you can keep using the car (and see the level here).</li>
+            <li>When full, the red LED turns off and PiCar tells you. A full charge from empty takes roughly 2-3 hours.</li>
+          </ol>
+          <p class="hint">The pack is 2 × 18650 Li-ion (2000 mAh, 14.8 Wh). Charge is estimated from voltage, so
+            treat the percentage as approximate - it is most accurate after the car has rested for a few seconds.</p>
+        </div>
+      </div>
+
+      <div class="gpane" id="g-settings"><div id="settings-form"></div></div>
+
+      <div class="gpane" id="g-cloud">
+        <div class="card">
+          <h3><svg><use href="#i-cloud"/></svg>Azure AI services</h3>
+          <div class="svc-row" id="svc-row"></div>
+          <form id="cloud-form" autocomplete="off">
+            <label class="field">Region (of your Azure AI services / Speech resource)
+              <input id="az-region" list="az-regions" placeholder="eastus"></label>
+            <datalist id="az-regions">
+              <option value="eastus"><option value="westus"><option value="westeurope"><option value="northeurope">
+              <option value="francecentral"><option value="uksouth"><option value="swedencentral"><option value="centralindia">
+              <option value="southeastasia"><option value="eastasia"><option value="koreacentral"><option value="australiaeast">
+            </datalist>
+            <label class="field">Endpoint (for Vision)
+              <input id="az-endpoint" placeholder="https://your-resource.cognitiveservices.azure.com/"></label>
+            <label class="field">Azure AI services key <small class="saved" id="k-ai"></small>
+              <input id="az-key" type="password" placeholder="paste KEY 1 from Keys and Endpoint"></label>
+            <label class="field">Vision key (only if Vision is a separate resource) <small class="saved" id="k-vision"></small>
+              <input id="az-vkey" type="password" placeholder="optional"></label>
+            <label class="field">Azure Maps key <small class="saved" id="k-maps"></small>
+              <input id="az-mkey" type="password" placeholder="paste the Primary key of your Azure Maps account"></label>
+            <div class="btn-row"><button class="btn primary" type="submit">Save</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-ai"/></svg>AI brain (Driver agent)</h3>
+          <div class="svc-row" id="brain-row"></div>
+          <div class="row"><span>Brain</span>
+            <select id="ai-brain"><option value="auto">Auto (Claude, else Azure, else offline)</option>
+              <option value="azure">Azure OpenAI</option><option value="claude">Claude</option>
+              <option value="offline">Offline commands only</option></select></div>
+          <label class="field">Azure OpenAI endpoint
+            <input id="aoai-endpoint" placeholder="https://your-resource.openai.azure.com/"></label>
+          <label class="field">Deployment name
+            <input id="aoai-deployment" placeholder="picar-brain"></label>
+          <div class="row"><span>Reasoning effort (lower = faster replies)</span>
+            <select id="aoai-effort"><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>default</option></select></div>
+          <div class="btn-row"><button class="btn primary" id="brain-save">Save brain</button>
+            <button class="btn" data-test="brain"><svg><use href="#i-ai"/></svg>Test brain</button></div>
+          <p class="hint">Uses the Azure AI services key above (same resource). Deploy a model in Azure AI Foundry or with
+            <code>az cognitiveservices account deployment create</code>.</p>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-volume"/></svg>Voice, vision &amp; maps</h3>
+          <div class="row"><span>Speak with the Azure neural voice</span><input type="checkbox" class="switch" id="az-use-voice"></div>
+          <div class="row"><span>Voice</span><select id="az-voice"></select></div>
+          <div class="row"><span>Transcribe “hey car” commands with Azure</span><input type="checkbox" class="switch" data-setting="cloud_stt"></div>
+          <div class="row"><span>Describe scenes with Azure Vision</span><input type="checkbox" class="switch" data-setting="cloud_vision"></div>
+          <div class="btn-row test-row">
+            <button class="btn" data-test="speech"><svg><use href="#i-volume"/></svg>Test speech</button>
+            <button class="btn" data-test="vision"><svg><use href="#i-eye"/></svg>Test vision</button>
+            <button class="btn" data-test="maps"><svg><use href="#i-map"/></svg>Test maps</button>
+          </div>
+          <p class="hint" id="test-result"></p>
+        </div>
+        <div class="card">
+          <h3><svg><use href="#i-key"/></svg>Set up with Azure for Students</h3>
+          <ol class="howto">
+            <li>Open <a href="https://portal.azure.com" target="_blank" rel="noopener">portal.azure.com</a> and sign in with your student account.</li>
+            <li><b>Create a resource → "Azure AI services"</b> (multi-service). Pick region <b>East US</b> (or West Europe / Southeast Asia) so scene captions are available. Pricing tier: Standard S0.</li>
+            <li>Open it → <b>Keys and Endpoint</b>. Copy <b>KEY 1</b>, the <b>Endpoint</b> and the <b>Location/Region</b> into the fields above.</li>
+            <li><b>Create a resource → "Azure Maps"</b> (Gen2 pricing). Open it → <b>Authentication</b> → copy the <b>Primary Key</b>.</li>
+            <li>Save, then press the three <b>Test</b> buttons.</li>
+          </ol>
+          <p class="hint">Tip: separate free-tier (F0) <b>Speech</b> and <b>Computer Vision</b> resources also work - put the Speech key in "AI services key" and the Vision key in "Vision key". Keys stay on the Pi (data/secrets.json, mode 600) and are never sent to the phone.</p>
+        </div>
+      </div>
+
+      <div class="gpane" id="g-sys">
+        <div class="card"><h3>Raspberry Pi</h3><table class="kv" id="sys-table"></table></div>
+        <div class="card"><h3>Activity</h3><ul id="event-log" class="elog tall"></ul></div>
+        <div class="card"><h3>Photos</h3><div id="photos" class="photos"></div></div>
+        <div class="card">
+          <h3>Power</h3>
+          <div class="btn-row">
+            <button class="btn" data-power="reboot"><svg><use href="#i-refresh"/></svg>Reboot</button>
+            <button class="btn danger" data-power="shutdown"><svg><use href="#i-power"/></svg>Shut down</button>
+          </div>
+          <p class="hint">Shut down before switching the car off to protect the SD card.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============================== DOCK ============================== -->
+  <nav class="dock">
+    <button data-view="drive" class="active"><svg><use href="#i-joystick"/></svg><span>Drive</span></button>
+    <button data-view="auto"><svg><use href="#i-autopilot"/></svg><span>Autopilot</span></button>
+    <button data-view="agent" class="ai-tab"><svg><use href="#i-ai"/></svg><span>AI</span></button>
+    <button data-view="map"><svg><use href="#i-map"/></svg><span>Map</span></button>
+    <button data-view="garage"><svg><use href="#i-garage"/></svg><span>Garage</span></button>
+  </nav>
+</div>
+
+<div id="charge-overlay" class="charge-overlay hidden" aria-live="polite">
+  <div class="co-ring">
+    <svg viewBox="0 0 200 200"><circle class="track" cx="100" cy="100" r="88"/><circle class="arc" id="co-arc" cx="100" cy="100" r="88"/></svg>
+    <div class="co-label"><svg class="co-bolt"><use href="#i-bolt"/></svg><b id="co-soc">—</b><span id="co-state">Charging</span></div>
+  </div>
+  <p class="co-eta" id="co-eta"></p>
+  <p class="co-sub" id="co-sub">Motors and vision are paused while I charge.</p>
+  <div class="btn-row">
+    <button class="btn" id="co-min">Minimise</button>
+    <button class="btn primary" id="co-exit">Exit charge mode</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status"></div>
+<script src="scene.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

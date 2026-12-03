@@ -1,0 +1,16 @@
+[workspace]
+name = "picar-ros"
+description = "ROS 2 Jazzy (RoboStack) bridge for PiCar OS"
+channels = ["robostack-jazzy", "conda-forge"]
+platforms = ["linux-aarch64"]
+
+[dependencies]
+python = "3.12.*"
+ros-jazzy-ros-base = "*"
+requests = "*"
+
+[tasks]
+bridge = "python picar_bridge.py"
+# record everything the car sees and does at full rate (MCAP) - a training/evaluation dataset
+record = "ros2 bag record -s mcap -o bags/picar_$(date +%Y%m%d-%H%M%S) /cmd_vel /picar/cmd_executed /ultrasonic /battery /fix /image_raw/compressed /picar/grayscale /picar/state /picar/detections /picar/events /vla/status /vla/goal"
+topics = "ros2 topic list"

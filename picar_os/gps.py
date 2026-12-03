@@ -1,0 +1,410 @@
+"""GPS: position sources, geodesy helpers, saved places and waypoint missions.
+
+Sources (``settings.gps_source``):
+  phone   the browser's Geolocation API on the phone (needs the HTTPS address).
+          If the phone rides on the car, its compass becomes the car's heading.
+  serial  a USB/UART GPS module speaking NMEA 0183 (e.g. u-blox NEO-6M/M8N).
+  sim     a simulated fix that integrates the commanded motion (bicycle model),
+          for testing missions on the desk.
+  auto    serial if a USB GPS is plugged in, otherwise phone.
+"""
+from __future__ import annotations
+
+import collections
+import glob
+import json
+import logging
+import math
+import re
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+EARTH_R = 6371008.8  # m
+
+
+# ------------------------------------------------------------------ geodesy
+def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in metres."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * EARTH_R * math.asin(min(1.0, math.sqrt(a)))
+
+
+def bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial bearing from point 1 to point 2, degrees clockwise from north."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+
+def wrap180(deg: float) -> float:
+    return (deg + 180) % 360 - 180
+
+
+def check_coords(lat, lon) -> tuple[float, float]:
+    """Validate a latitude/longitude pair; returns them as floats or raises ValueError."""
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        raise ValueError("invalid coordinates") from None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("invalid coordinates")
+    return lat, lon
+
+
+def _opt_float(value, lo: float = -math.inf, hi: float = math.inf) -> float | None:
+    """Optional numeric input (e.g. from the phone) -> finite float within [lo, hi], else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) and lo <= out <= hi else None
+
+
+def destination(lat: float, lon: float, brg: float, dist: float) -> tuple[float, float]:
+    """Point reached travelling ``dist`` metres on bearing ``brg`` (degrees)."""
+    d, b = dist / EARTH_R, math.radians(brg)
+    p1, l1 = math.radians(lat), math.radians(lon)
+    p2 = math.asin(math.sin(p1) * math.cos(d) + math.cos(p1) * math.sin(d) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(p1), math.cos(d) - math.sin(p1) * math.sin(p2))
+    return math.degrees(p2), (math.degrees(l2) + 540) % 360 - 180
+
+
+# ------------------------------------------------------------------ NMEA
+def _nmea_coord(value: str, hemi: str) -> float | None:
+    if not value:
+        return None
+    dot = value.index(".")
+    deg = float(value[:dot - 2])
+    minutes = float(value[dot - 2:])
+    out = deg + minutes / 60
+    return -out if hemi in ("S", "W") else out
+
+
+def parse_nmea(line: str) -> dict | None:
+    """Parse RMC/GGA sentences into a partial fix dict (checksum verified)."""
+    line = line.strip()
+    if not line.startswith("$") or "*" not in line:
+        return None
+    body, _, checksum = line[1:].partition("*")
+    calc = 0
+    for ch in body:
+        calc ^= ord(ch)
+    try:
+        if int(checksum[:2], 16) != calc:
+            return None
+    except ValueError:
+        return None
+    f = body.split(",")
+    kind = f[0][2:]
+    try:
+        if kind == "RMC" and len(f) > 8:
+            if f[2] != "A":
+                return {"valid": False}
+            out = {"valid": True, "lat": _nmea_coord(f[3], f[4]), "lon": _nmea_coord(f[5], f[6])}
+            if f[7]:
+                out["speed"] = float(f[7]) * 0.514444  # knots -> m/s
+            if f[8]:
+                out["course"] = float(f[8])
+            return out
+        if kind == "GGA" and len(f) > 9:
+            if f[6] in ("", "0"):
+                return {"valid": False}
+            out = {"valid": True, "lat": _nmea_coord(f[2], f[3]), "lon": _nmea_coord(f[4], f[5])}
+            if f[8]:
+                out["accuracy"] = float(f[8]) * 5.0  # HDOP x ~5 m UERE (rough)
+            if f[9]:
+                out["alt"] = float(f[9])
+            out["sats"] = int(f[7] or 0)
+            return out
+    except (ValueError, IndexError):
+        return None
+    return None
+
+
+# ------------------------------------------------------------------ service
+@dataclass
+class Fix:
+    lat: float
+    lon: float
+    accuracy: float | None = None   # m (1-sigma-ish)
+    alt: float | None = None
+    speed: float | None = None      # m/s
+    course: float | None = None     # deg, direction of travel
+    source: str = "phone"
+    t: float = 0.0                  # time.monotonic()
+
+
+class GpsService:
+    STALE_S = 5.0
+
+    def __init__(self, store, simulate: bool = False) -> None:
+        self.store = store
+        self.simulate = simulate
+        self.lock = threading.Lock()
+        self.fix: Fix | None = None
+        self.compass: tuple[float, float] | None = None   # (deg, t)
+        self.track: collections.deque[list[float]] = collections.deque(maxlen=600)
+        self.serial_port: str | None = None
+        self.serial_status = "not connected"
+        self._running = False
+        self._sim_heading = 0.0
+
+    # ------------------------------------------------------------- lifecycle
+    @property
+    def source(self) -> str:
+        src = self.store.s.gps_source
+        if self.simulate and src == "auto":
+            return "sim"
+        if src == "auto":
+            return "serial" if self.serial_port else "phone"
+        return src
+
+    def start(self) -> None:
+        self._running = True
+        threading.Thread(target=self._serial_loop, name="gps-serial", daemon=True).start()
+
+    def stop(self) -> None:
+        self._running = False
+
+    def _candidate_ports(self) -> list[str]:
+        ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+        if self.store.s.gps_source == "serial":
+            ports += ["/dev/serial0"]
+        return ports
+
+    def _serial_loop(self) -> None:
+        try:
+            import serial  # pyserial
+        except ImportError:
+            self.serial_status = "pyserial not installed"
+            return
+        while self._running:
+            if self.store.s.gps_source not in ("auto", "serial"):
+                time.sleep(2)
+                continue
+            for port in self._candidate_ports():
+                for baud in (9600, 38400, 115200):
+                    try:
+                        with serial.Serial(port, baud, timeout=1.5) as ser:
+                            got_nmea = False
+                            deadline = time.monotonic() + 3
+                            while self._running and (got_nmea or time.monotonic() < deadline):
+                                raw = ser.readline().decode("ascii", "ignore")
+                                data = parse_nmea(raw)
+                                if data is None:
+                                    if got_nmea and not raw:
+                                        break  # port went quiet
+                                    continue
+                                if not got_nmea:
+                                    got_nmea = True
+                                    self.serial_port = port
+                                    log.info("GPS module found on %s @ %d baud", port, baud)
+                                self.serial_status = f"{port} @ {baud}"
+                                if data.get("valid") and data.get("lat") is not None:
+                                    self._merge_serial(data)
+                                elif not data.get("valid"):
+                                    self.serial_status = f"{port}: searching for satellites"
+                    except Exception:  # noqa: BLE001 - port busy/unplugged
+                        pass
+                    if self.serial_port == port:
+                        break
+            self.serial_port = None
+            self.serial_status = "not connected"
+            time.sleep(3)
+
+    def _merge_serial(self, d: dict) -> None:
+        if self.source != "serial":
+            return
+        with self.lock:
+            prev = self.fix if self.fix and self.fix.source == "serial" else None
+            fix = Fix(d["lat"], d["lon"], d.get("accuracy", prev.accuracy if prev else None),
+                      d.get("alt", prev.alt if prev else None),
+                      d.get("speed", prev.speed if prev else None),
+                      d.get("course", prev.course if prev else None), "serial", time.monotonic())
+            self._set_fix(fix)
+
+    # --------------------------------------------------------------- inputs
+    def update_from_phone(self, lat: float, lon: float, accuracy: float | None = None,
+                          alt: float | None = None, speed: float | None = None,
+                          course: float | None = None) -> bool:
+        if self.source != "phone":
+            return False
+        lat, lon = check_coords(lat, lon)
+        # the browser sends whatever it likes (null, strings, NaN): only finite numbers reach the
+        # 20 Hz control loop, anything else becomes None ("unknown")
+        course = _opt_float(course)
+        fix = Fix(lat, lon, _opt_float(accuracy, 0.0), _opt_float(alt), _opt_float(speed, 0.0),
+                  course % 360 if course is not None else None, "phone", time.monotonic())
+        with self.lock:
+            self._set_fix(fix)
+        return True
+
+    def update_compass(self, heading: float) -> None:
+        self.compass = ((heading + self.store.s.heading_offset) % 360, time.monotonic())
+
+    def sim_step(self, speed_pct: float, steer_deg: float, dt: float) -> None:
+        """Integrate commanded motion with a kinematic bicycle model."""
+        if self.source != "sim":
+            return
+        with self.lock:
+            if self.fix is None or self.fix.source != "sim":
+                self.fix = Fix(self.store.s.sim_lat, self.store.s.sim_lon, 3.0, source="sim", t=time.monotonic())
+            v = speed_pct / 100 * 0.45            # PiCar-X tops out around 0.45 m/s
+            wheelbase = 0.095                     # m
+            self._sim_heading = (self._sim_heading
+                                 + math.degrees(v / wheelbase * math.tan(math.radians(steer_deg))) * dt) % 360
+            lat, lon = destination(self.fix.lat, self.fix.lon, self._sim_heading, v * dt)
+            self._set_fix(Fix(lat, lon, 3.0, None, abs(v), self._sim_heading if abs(v) > 0.01 else self.fix.course,
+                              "sim", time.monotonic()))
+            self.compass = (self._sim_heading, time.monotonic())
+
+    def _set_fix(self, fix: Fix) -> None:
+        if not self.track or haversine(self.track[-1][0], self.track[-1][1], fix.lat, fix.lon) > 1.0:
+            self.track.append([round(fix.lat, 7), round(fix.lon, 7)])
+        self.fix = fix
+
+    # --------------------------------------------------------------- outputs
+    def current(self) -> Fix | None:
+        f = self.fix
+        if f is None or time.monotonic() - f.t > self.STALE_S:
+            return None
+        return f
+
+    def heading(self) -> tuple[float | None, str]:
+        """Best estimate of the car's heading and where it came from."""
+        now = time.monotonic()
+        if self.compass and now - self.compass[1] < 2.0 and (self.store.s.phone_mounted or self.source == "sim"):
+            return self.compass[0], "compass"
+        f = self.current()
+        if f and f.course is not None and (f.speed or 0) > 0.25:
+            return f.course, "gps-course"
+        return None, "none"
+
+    def status(self) -> dict:
+        f = self.current()
+        hdg, hsrc = self.heading()
+        out = {"source": self.source, "fix": f is not None, "serial": self.serial_status,
+               "heading": round(hdg, 1) if hdg is not None else None, "heading_source": hsrc}
+        if f:
+            d = asdict(f)
+            d["age"] = round(time.monotonic() - f.t, 1)
+            d.pop("t")
+            out.update({k: (round(v, 7) if isinstance(v, float) else v) for k, v in d.items()})
+        return out
+
+
+# ------------------------------------------------------------------ places & missions
+class Places:
+    """Named locations ("home", "garage"...) persisted to disk."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        try:
+            self.items: dict[str, dict] = json.loads(self.path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.items = {}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.items, indent=2))
+
+    def add(self, name: str, lat: float, lon: float) -> dict:
+        name = " ".join(name.split())[:40]
+        if not name:
+            raise ValueError("place needs a name")
+        lat, lon = check_coords(lat, lon)
+        with self.lock:
+            self.items[name.lower()] = {"name": name, "lat": lat, "lon": lon}
+            self._save()
+            return self.items[name.lower()]
+
+    def remove(self, name: str) -> None:
+        with self.lock:
+            self.items.pop(name.lower(), None)
+            self._save()
+
+    @staticmethod
+    def _norm(name: str) -> str:
+        return " ".join(str(name).lower().split())
+
+    def find(self, name: str) -> dict | None:
+        """Exact (case/whitespace-insensitive) match first; otherwise a saved place whose name
+        appears as whole word(s) in the query ("the garage" -> "garage"), longest name wins.
+        Never the reverse: find("charger") must not return a place called "c" or "char", and
+        find("home") must not return "home depot" - the battery return-to-charger flow relies on it."""
+        key = self._norm(name)
+        if not key:
+            return None
+        with self.lock:
+            items = {self._norm(k): v for k, v in self.items.items()}
+        if key in items:
+            return items[key]
+        best: tuple[int, dict] | None = None
+        for k, v in items.items():
+            if k and re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", key):
+                if best is None or len(k) > best[0]:
+                    best = (len(k), v)
+        return best[1] if best else None
+
+    def list(self) -> list[dict]:
+        return list(self.items.values())
+
+
+class Mission:
+    """An ordered list of waypoints that the Navigate mode drives through."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.waypoints: list[dict] = []
+        self.index = 0
+        self.active = False
+
+    def set(self, waypoints: list[dict]) -> None:
+        wps = []
+        for i, w in enumerate(waypoints):          # validate everything before replacing the mission
+            if not isinstance(w, dict) or "lat" not in w or "lon" not in w:
+                raise ValueError(f"waypoint {i + 1} needs lat and lon")
+            lat, lon = check_coords(w["lat"], w["lon"])
+            wps.append({"lat": lat, "lon": lon, "name": str(w.get("name") or f"Waypoint {i + 1}")[:40]})
+        with self.lock:
+            self.waypoints = wps
+            self.index = 0
+
+    def add(self, lat: float, lon: float, name: str | None = None) -> None:
+        lat, lon = check_coords(lat, lon)
+        with self.lock:
+            self.waypoints.append({"lat": lat, "lon": lon,
+                                   "name": str(name or f"Waypoint {len(self.waypoints) + 1}")[:40]})
+
+    def clear(self) -> None:
+        with self.lock:
+            self.waypoints, self.index, self.active = [], 0, False
+
+    def current(self) -> dict | None:
+        with self.lock:
+            return self.waypoints[self.index] if self.index < len(self.waypoints) else None
+
+    def advance(self) -> dict | None:
+        with self.lock:
+            self.index += 1
+            if self.index >= len(self.waypoints):
+                self.active = False
+            return self.waypoints[self.index] if self.index < len(self.waypoints) else None
+
+    @property
+    def done(self) -> bool:
+        return self.index >= len(self.waypoints)
+
+    def to_dict(self) -> dict:
+        with self.lock:
+            return {"waypoints": list(self.waypoints), "index": self.index, "active": self.active}

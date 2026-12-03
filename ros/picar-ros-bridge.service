@@ -1,0 +1,19 @@
+# Optional: start the ROS 2 bridge at boot, after PiCar OS.
+#   sudo cp picar-ros-bridge.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now picar-ros-bridge
+[Unit]
+Description=PiCar OS ROS 2 bridge (ROS 2 Jazzy via RoboStack/pixi)
+After=picar-os.service network-online.target
+Wants=picar-os.service
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/Documents/project/ros
+ExecStart=/home/pi/.pixi/bin/pixi run --frozen bridge
+Restart=on-failure
+RestartSec=5
+# Environment=PICAR_OS_PIN=1234
+# Environment=ROS_DOMAIN_ID=0
+
+[Install]
+WantedBy=multi-user.target

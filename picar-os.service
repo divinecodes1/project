@@ -1,0 +1,25 @@
+[Unit]
+Description=PiCar OS - agentic AI operating layer for the PiCar-X
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/Documents/project
+ExecStart=/usr/bin/python3 -m picar_os
+Environment=PYTHONUNBUFFERED=1
+# Optional but recommended: require a PIN (sent by the app as the X-Pin header)
+# for every control action (all POST/DELETE requests under /api/). The app asks
+# for it once and remembers it. Without a PIN anyone on the same network can
+# drive the car; cross-site requests from other web pages are refused either way
+# (JSON body and same-origin checks). Pick your own PIN rather than an example
+# value; `sudo systemctl edit picar-os` keeps it out of this file (note that local
+# users can still read it with `systemctl show`).
+# Environment=PICAR_OS_PIN=<your-pin>
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

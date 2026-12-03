@@ -1,0 +1,11 @@
+{
+  "name": "PiCar OS",
+  "short_name": "PiCar OS",
+  "description": "Autonomous driving, AI agent and GPS navigation for the PiCar-X",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07090c",
+  "theme_color": "#07090c",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

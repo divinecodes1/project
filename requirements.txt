@@ -1,0 +1,7 @@
+# PiCar OS runs on Raspberry Pi OS (Bookworm, 64-bit) with SunFounder's stack installed
+# system-wide (robot-hat, picar-x, vilib - see the PiCar-X docs). Those bring:
+#   picamera2, opencv, numpy, flask, tflite-runtime, vosk, sounddevice, piper-tts, pyserial
+#
+# Extra dependency for the Claude-powered agent (installed for user pi):
+#   pip3 install --user --break-system-packages -r requirements.txt
+anthropic>=1.0
