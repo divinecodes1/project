@@ -21,7 +21,7 @@ You can talk to the car, see what it perceives, give it a GPS destination, and w
 ```
 
 Design rationale and citations: [docs/RESEARCH.md](docs/RESEARCH.md).
-Course project built on this stack (ASE-M-2, Winter Term 2026/27): [docs/RouteGuard_Complete_Project_Proposal.pdf](docs/RouteGuard_Complete_Project_Proposal.pdf).
+Course project built on this stack (ASE-M-2, Winter Term 2026/27): RouteGuard, see [below](#routeguard-course-project) and [docs/ROUTEGUARD.md](docs/ROUTEGUARD.md).
 
 ## Quick start
 
@@ -69,8 +69,8 @@ PiCar is organised as specialist agents. Each one has a status card under **AI �
 
 | Agent | Job | Runs on |
 |---|---|---|
-| **Driver** | Talks with you, plans and delegates to the others | **Azure OpenAI** (`gpt-5.4-mini`, deployment `picar-brain`), or Claude with an Anthropic key, otherwise an offline command planner |
-| **Perception** | Objects, people, signs, lanes, scene descriptions, reading text | SSD-MobileNet on the Pi + **Azure Vision** |
+| **Driver** | Talks with you, plans and delegates to the others | **Azure OpenAI** (`gpt-6.1-terra`, deployment `picar-vla`), or Claude with an Anthropic key, otherwise an offline command planner |
+| **Perception** | Objects, people, signs, lanes, scene descriptions, reading text | SSD-MobileNet on the IMX500 AI Camera (CPU fallback) + **Azure Vision** |
 | **Navigator** | GPS, saved places, place search, walking routes, missions | Phone/USB GPS + **Azure Maps** |
 | **Voice** | "Hey car" wake word, speech recognition, speaking | Vosk (offline wake word) + **Azure Speech**, falling back to Piper |
 | **Safety** | Collision, edge, traffic and E-stop layers | Deterministic code at 20 Hz. No agent can override it |
@@ -82,7 +82,7 @@ Try: *"Hey car, explore and report"*, *"read the sign"*, *"what do you see?"*, *
 
 ## Azure (works with Azure for Students)
 
-Azure for Students **can't pay for Claude**: Microsoft requires a pay-as-you-go subscription with a card for Claude in Foundry. This subscription *does* have quota for Azure OpenAI models, so the Driver agent runs on **Azure OpenAI `gpt-5.4-mini`**, paid from the student credit. It uses the same tools and safety layers as the Claude driver (`picar_os/azure_brain.py`, v1 Chat Completions with function calling and camera images). Choose the brain in Garage › Cloud › *AI brain*: Auto (Claude if a key is set, else Azure, else offline), Azure, Claude or Offline. Azure's own AI services are used too:
+Azure for Students **can't pay for Claude**: Microsoft requires a pay-as-you-go subscription with a card for Claude in Foundry. This subscription *does* have quota for Azure OpenAI models, so the Driver agent runs on **Azure OpenAI `gpt-6.1-terra`** (deployment `picar-vla`), paid from the student credit. It uses the same tools and safety layers as the Claude driver (`picar_os/azure_brain.py`, v1 Chat Completions with function calling and camera images). Choose the brain in Garage › Cloud › *AI brain*: Auto (Claude if a key is set, else Azure, else offline), Azure, Claude or Offline. Azure's own AI services are used too:
 
 | Service | What PiCar does with it | Fallback without it |
 |---|---|---|
@@ -90,16 +90,16 @@ Azure for Students **can't pay for Claude**: Microsoft requires a pay-as-you-go 
 | Azure AI **Vision** (Image Analysis 4.0) | Scene captions, details, objects, reading signs (OCR) for "what do you see", "read the sign" and the Scout | On-car SSD-MobileNet object list |
 | Azure **Maps** | Search places and addresses near the car, and walking routes along real paths (Route Directions 2025-01-01, `travelMode: walking`), thinned into ~8 m waypoints | Saved places and straight-line waypoints |
 
-**What was provisioned on 2026-11-11** (with `az`, subscription "Azure for Students", region policy allows only francecentral, swedencentral, spaincentral, austriaeast and uaenorth):
+**What is provisioned** (first set up on 2026-11-11 with `az`; the model deployment has changed since, subscription "Azure for Students", region policy allows only francecentral, swedencentral, spaincentral, austriaeast and uaenorth):
 
 | Resource | Name | Region / SKU |
 |---|---|---|
 | Resource group | `picar-rg` | France Central |
 | Azure AI services (Speech, Vision, OpenAI) | `picar-ai-d5bfd6` | France Central, S0 |
-| Model deployment (Driver brain) | `picar-brain` = `gpt-5.4-mini` 2026-03-17 | GlobalStandard, 50K tokens/min |
+| Model deployment (Driver, VLA pilot, RouteGuard mode B) | `picar-vla` = `gpt-6.1-terra` | 100K tokens/min. The only deployment: the earlier `picar-brain` (`gpt-5.4-mini`) was deleted, so there is no second Azure model to fall back to |
 | Azure Maps | `picar-maps-d5bfd6` | Global, Gen2 |
 
-Every service has been tested live: speech synthesis, scene captioning, place search, and a tool-calling conversation (the brain called `look` and `charging` by itself, with about 1 second per reply).
+Every service has been tested live: speech synthesis, scene captioning, place search, and a tool-calling conversation (the brain called `look` and `charging` by itself, with about 1 second per reply). That conversation test ran on the earlier `gpt-5.4-mini` deployment.
 
 **Costs:** everything is pay-per-use from the student credit. Watch it at [portal.azure.com](https://portal.azure.com) › Cost Management. Cost-saving switches: *AI brain* → Offline, *Speak with the Azure voice* off, *Describe scenes with Azure Vision* off. To delete everything: `az group delete -n picar-rg`. PiCar then falls back to its offline agents.
 
@@ -147,7 +147,7 @@ and the Driver hands the goal to the Pilot (tool `vla_drive`).
 
 ```
  camera frame ─┐
- instruction ──┼─► VLA model (Azure OpenAI gpt-5.4-mini, or Claude) ─► action chunk (JSON, schema-checked)
+ instruction ──┼─► VLA model (Azure OpenAI gpt-6.1-terra, or Claude) ─► action chunk (JSON, schema-checked)
  sonar, edge, ─┤     ~1 s per step                                   {thought, ≤4 × (speed, steer, seconds),
  overrides,    │                                                       camera pan/tilt, continue|done|impossible}
  last 5 steps ─┘                                                              │
@@ -205,11 +205,37 @@ Each intervention is shown on screen with a reason (for example "Yielding to a p
 
 * **Cooling: a Pi 5 needs a fan or heatsink.** On this car the CPU sat at 82–86 °C even when idle, and the firmware reported soft throttling. PiCar OS includes a thermal governor: perception normally runs at 3 Hz, or 8 Hz while an autopilot mode or the AI needs vision. Above 78 °C it is capped at 4 Hz; above 83 °C it drops to 1 Hz and object detection pauses. Fit the official Active Cooler to get full vision.
 * **Rear camera:** an OV5647 faces backwards (front = IMX500). Tap the rear-camera button on the Drive view, or just reverse: the view switches to the rear camera and back 1.5 s after you stop. The picture is mirrored like a rear-view mirror. The rear camera only runs while someone watches it, to spare the CPU. The stock OV5647 colour tuning turns this module blue, so it uses fixed colour gains (Garage › Settings › Rear camera). Cameras are picked by sensor model, so start-up order can't swap them.
-* **Camera:** the car carries the Raspberry Pi AI Camera (Sony IMX500). PiCar OS uses it as a plain camera through Picamera2, and object detection runs on the Pi's CPU (SSD-MobileNet). The RouteGuard course project moves detection onto the IMX500 itself.
+* **Camera:** the car carries the Raspberry Pi AI Camera (Sony IMX500). Object detection runs on the sensor itself (stock SSD-MobileNetV2, `ai_camera_detection`), with the CPU detector as a fallback. RouteGuard loads its own YOLO11n network there instead (`rg_detector = routeguard`, restart to apply).
 * **Battery switch:** if the battery reads 0 V, the app shows **OFF** and warns you. The Pi is then on USB power, so the motors, servos, speaker amplifier and ultrasonic sensor won't work.
 * **Charging offset:** while charging, the voltage reads high by the charger's current × internal resistance. On this car, with a phone charger, that was measured at 0.08 V. The monitor learns it from each plug-in and unplug, so the percentage stays honest.
 * **Battery pack:** 2 × 18650 Li-ion, 2000 mAh, 14.8 Wh, 8.4 V full, with over-discharge cut-off at 6.0 V (SunFounder Robot HAT V4 docs).
 * **Calibration:** use Garage › Calibrate (servo trims, motor direction, floor sensors). It writes the same `/opt/picar-x/picar-x.conf` that SunFounder's scripts use.
+
+## RouteGuard (course project)
+
+RouteGuard (ASE-M-2, Winter Term 2026/27) turns the car into a small courier: it follows a taped
+route from Station A to Station B, detects pedestrians, barriers, parcels, station markers and a
+junction marker with a six-class **YOLO11n running on the IMX500**, confirms detections over
+several frames, and runs a mission state machine (yield, wait at a barrier, look left and right at
+a junction, stop at the destination). At junctions and ambiguous events a decision mode is asked
+while the car is stopped: **A** local rules (offline), **B** Azure OpenAI (`picar-vla`,
+gpt-6.1-terra) or **C** our own fusion MLP on Azure ML, both through an authenticated gateway.
+Every decision still passes the safety layers above; the cloud never sets speed or steering.
+
+Start a mission in **Autopilot › RouteGuard mission**: pick the decision mode (locked while a
+mission runs) and the target, press **Start mission**. The panel shows the state, confirmed tracks,
+the last decision with its latency and validator result, the self-check and a link to the session
+log (`data/routeguard/<session>/`).
+
+| Document | Contents |
+|---|---|
+| [docs/ROUTEGUARD.md](docs/ROUTEGUARD.md) | Architecture, data flow, component → file map, API, week-by-week runbook, stopping-distance calibration, demo checklist, safety rules |
+| [training/README.md](training/README.md) | Record, label, split, train, export to the IMX500, thresholds |
+| [cloud/README.md](cloud/README.md) | Gateway, modes B and C, device tokens, deploy and tear down |
+| [evaluation/README.md](evaluation/README.md) | Q1–Q5 evaluation, result files, reporting rules |
+| [docs/presentation/OUTLINE.md](docs/presentation/OUTLINE.md) | Presentation outline; every number is a placeholder pointing at its result file |
+| [docs/AI_TOOL_STATEMENT.md](docs/AI_TOOL_STATEMENT.md) | Draft statement on AI tool use (team sections to complete) |
+| [docs/RouteGuard_Complete_Project_Proposal.pdf](docs/RouteGuard_Complete_Project_Proposal.pdf) | Proposal, revision 4 (§10 still names gpt-5.4-mini for mode B; the deployed model is gpt-6.1-terra) |
 
 ## Optional PIN
 
@@ -245,6 +271,10 @@ picar_os/
   server.py      Flask API, HTTP + HTTPS (self-signed cert in data/tls/)
   fusion.py      EKF pose estimate (commanded motion + GPS + compass) - written, not yet wired into the brain
   mapping.py     sonar occupancy grid ("miniature lidar") - written, not yet wired into the brain
+  routeguard/    RouteGuard course project: contract, tracker, mission, rules, cloud client, inspector, mode (PiCar OS adapter)
+training/        RouteGuard dataset, training, IMX500 export, thresholds
+cloud/           RouteGuard gateway (modes B/C) and fusion model
+evaluation/      RouteGuard evaluation harness (Q1-Q5)
 ros/             ROS 2 Jazzy (RoboStack/pixi) workspace: picar_bridge.py, picar_ros_util.py, pixi.toml
 web/             index.html · style.css · app.js · scene.js (AR overlay + top-down scene)
 docs/            RESEARCH.md - literature and design rationale
@@ -272,3 +302,4 @@ docs/            RESEARCH.md - literature and design rationale
 | GET · POST | `/api/maps/search?q=` · `/api/maps/route` | Azure Maps place search · walking route → mission |
 | POST | `/api/battery/charge_mode` · `/api/battery/return_home` | `{"on": true}` · drive to "charger"/"home" |
 | GET | `/stream.mjpg` · `/snapshot.jpg` | Camera; add `?cam=rear` for the rear camera |
+| GET · POST | `/api/routeguard/status` · `/start` · `/stop` · `/mode` · `/token`, GET `/api/routeguard/events?session=` | RouteGuard mission (see [docs/ROUTEGUARD.md](docs/ROUTEGUARD.md#http-api)) |
