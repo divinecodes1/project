@@ -27,6 +27,7 @@ JSON = "application/json"
 class ServerFixBase(TmpStoreMixin, unittest.TestCase):
     def setUp(self):
         self.store = self.make_store(gps_source="phone")
+        self.store.update({"voice_enabled": True})
         self.hw = FakeHardware()
         self.gps = GpsService(self.store)
         self.mission = Mission()

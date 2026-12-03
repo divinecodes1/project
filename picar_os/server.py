@@ -653,6 +653,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
     @app.post("/api/voice/listen")
     def api_voice_listen():
         """Push-to-talk on the car microphone: listen for one sentence only."""
+        if not store.s.voice_enabled:
+            return jsonify(error="voice is disabled"), 503
         if listener is None or not listener.listen_once():
             return jsonify(error="the car microphone is not available"), 503
         return jsonify(ok=True)
@@ -662,6 +664,8 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
         text = str(body().get("text", "")).strip()
         if not text or speech is None:
             return jsonify(error="nothing to say"), 400
+        if not store.s.voice_enabled:
+            return jsonify(error="voice is disabled"), 503
         speech.say(text)
         return jsonify(ok=True)
 
@@ -1007,7 +1011,8 @@ def main(argv: list[str] | None = None) -> None:
         log.info("Open on your phone:  http://%s:%d", ip, args.port)
         if tls:
             log.info("   voice/GPS/compass: https://%s:%d  (accept the certificate once)", ip, https_port)
-    speech.say("PiCar online. All systems ready.")
+    if store.s.voice_enabled:
+        speech.say("PiCar online. All systems ready.")
     try:
         app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
     finally:

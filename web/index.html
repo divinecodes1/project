@@ -269,9 +269,10 @@
             see, reason and hold a conversation. The key is stored on the Pi only (data/secrets.json, mode 600).</p>
           <div class="row"><span>Thinking effort</span>
             <select data-setting="agent_effort"><option>low</option><option>medium</option><option>high</option></select></div>
+          <div class="row"><span>Enable voice input and output</span><input type="checkbox" class="switch" data-setting="voice_enabled"></div>
           <div class="row"><span>Always listen for "Hey car" (off = press Talk)</span><input type="checkbox" class="switch" data-setting="wake_word"></div>
           <div class="row"><span>Speak through the car</span><input type="checkbox" class="switch" data-setting="speak_on_car"></div>
-          <div class="row"><span>Also speak on this phone</span><input type="checkbox" class="switch" id="phone-tts"></div>
+          <div class="row" id="phone-tts-row"><span>Also speak on this phone</span><input type="checkbox" class="switch" id="phone-tts"></div>
           <div class="row"><span>Voice</span>
             <select data-setting="voice"><option value="piper">Neural (Piper)</option><option value="espeak">Robot (espeak)</option></select></div>
           <h4>Memory</h4>

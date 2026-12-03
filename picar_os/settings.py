@@ -63,6 +63,7 @@ class Settings:
     sim_lon: float = -122.1697
     # ---- AI agent & voice
     agent_effort: str = "low"    # low | medium | high  (lower = faster replies)
+    voice_enabled: bool = False  # master switch; disables microphone capture and all speech output
     wake_word: bool = False      # always listen for "hey car" (off: the car only listens when you press Talk)
     mic_gain: int = 12           # USB microphone capture gain 0-16 (12 = +18 dB; 0 was far too quiet)
     narrate: bool = True         # the car announces what autopilot is doing

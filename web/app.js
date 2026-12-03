@@ -581,7 +581,7 @@ async function carTalk() {
 }
 $("#car-mic").onclick = carTalk;
 function speakOnPhone(text) {
-  if (!ls.get("phoneTts", false) || !window.speechSynthesis) return;
+  if (!state.settings?.voice_enabled || !ls.get("phoneTts", false) || !window.speechSynthesis) return;
   const u = new SpeechSynthesisUtterance(text);
   u.rate = 1.05;
   speechSynthesis.speak(u);
@@ -694,6 +694,10 @@ const Agent = (() => {
     $("#quick").innerHTML = QUICK.map((q) => `<button class="chip-btn">${esc(q)}</button>`).join("");
     $("#quick").onclick = (e) => { const b = e.target.closest(".chip-btn"); if (b) send(b.textContent); };
     $("#composer").onsubmit = (e) => { e.preventDefault(); const i = $("#msg"); send(i.value); i.value = ""; };
+    const voiceEnabled = !!state.settings?.voice_enabled;
+    $("#mic").hidden = !voiceEnabled;
+    $("#car-mic").hidden = !voiceEnabled;
+    $("#phone-tts-row").hidden = !voiceEnabled;
     $("#mic").onclick = () => Voice.toggle($("#mic"));
     const dlg = $("#agent-dialog");
     $("#agent-settings-btn").onclick = () => { renderSetup(); dlg.showModal(); };

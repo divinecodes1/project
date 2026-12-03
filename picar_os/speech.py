@@ -85,6 +85,9 @@ class Speech:
         self._azure_warned = False
 
     def start(self) -> None:
+        if not self.store.s.voice_enabled:
+            self._running = False
+            return
         self._running = True
         threading.Thread(target=self._run, name="speech", daemon=True).start()
 
@@ -98,6 +101,8 @@ class Speech:
     def say(self, text: str, interrupt: bool = False, voice: str | None = None) -> None:
         """Queue an utterance. `voice` (azure | piper | espeak) overrides settings.voice for this
         utterance only; None uses the configured voice."""
+        if not self.store.s.voice_enabled:
+            return
         if voice is not None and voice not in VOICES:
             raise ValueError(f"unknown voice {voice!r} (use one of {', '.join(VOICES)})")
         text = " ".join(str(text).split())[:600]
@@ -127,7 +132,7 @@ class Speech:
     def _run(self) -> None:
         if not self.simulate and self.store.s.voice == "piper" and PIPER_MODEL.exists():
             self._piper_wav("ready")      # load the voice model now (~4 s) so the first reply isn't delayed
-        while self._running:
+        while self._running and self.store.s.voice_enabled:
             try:
                 text, voice = self.q.get(timeout=0.5)
             except queue.Empty:
@@ -238,6 +243,10 @@ class Listener:
         self.wake_conf = 0.0
 
     def start(self) -> None:
+        if not self.store.s.voice_enabled:
+            self.state = "off"
+            self._running = False
+            return
         if self.simulate:
             self.state, self.error = "unavailable", "simulation"
             return
@@ -280,6 +289,9 @@ class Listener:
         return None, int(info["default_samplerate"])
 
     def _run(self) -> None:
+        if not self.store.s.voice_enabled:
+            self.state = "off"
+            return
         try:
             import sounddevice as sd
             from vosk import KaldiRecognizer, Model, SetLogLevel
@@ -305,7 +317,7 @@ class Listener:
             except queue.Full:
                 pass
 
-        while self._running:
+        while self._running and self.store.s.voice_enabled:
             if not self.store.s.wake_word:
                 if self._ptt.is_set():
                     self._ptt.clear()
@@ -381,6 +393,9 @@ class Listener:
 
     def listen_once(self) -> bool:
         """Push-to-talk: capture exactly one sentence from the car microphone, then stop."""
+        if not self.store.s.voice_enabled:
+            self.state = "off"
+            return False
         if self.state in ("unavailable",) or not self._running:
             return False
         if self.store.s.wake_word:          # already listening all the time
@@ -506,4 +521,4 @@ class Listener:
         return {"state": self.state, "partial": self.partial, "last": self.last_heard, "error": self.error,
                 "engine": self.engine, "level_db": round(self.level, 1), "peak_db": round(self.peak, 1),
                 "wake_conf": round(self.wake_conf, 2),
-                "enabled": bool(self.store.s.wake_word)}
+                "enabled": bool(self.store.s.voice_enabled and self.store.s.wake_word)}
