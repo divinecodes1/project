@@ -234,7 +234,9 @@ class Mission:
                 return self._ask(EventType.ROUTE_LOST.value, S.FOLLOW_ROUTE, now)
             return self._stop_out("line lost")
         self._lost_since = None
-        self._asks = 0                     # moving again: the re-ask budget starts over
+        if not near:                       # moving again with a clear sonar: the re-ask budget starts over.
+            self._asks = 0                 # Not while near: a mode that keeps answering FOLLOW_ROUTE with
+                                           # something < OBSTACLE_CM ahead ends in REQUEST_HELP, not a loop
         return MissionOutput(S.FOLLOW_ROUTE.value, "follow_line", cfg.route_speed, 0.0, f"following ({ls})")
 
     def _yield(self, inp: MissionInput, now: float) -> MissionOutput:
@@ -346,6 +348,8 @@ class Mission:
         if pending is None and resp is not None:
             resp, reason = None, "unsolicited"
         self._pending = None
+        if resp is None and isinstance(raw, dict) and raw.get("error") and "action" not in raw:
+            reason = f"error:{raw['error']}"    # transport failure (timeout, http_502...), not "malformed"
         if resp is None:
             self._log_decision(raw if isinstance(raw, dict) else None, reason, None, req=req, sent=sent,
                                t_recv=t_recv)

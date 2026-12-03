@@ -102,13 +102,26 @@ def _has_pedestrian(req: DecisionRequest) -> bool:
 class JunctionImageClient(DecisionClient):
     """Mode B: attaches the current junction view (one JPEG) to junction requests. Never when any
     pedestrian track is present, ahead or in the scan (section 14); the GatewayClient strips them
-    again and the gateway refuses them, so this is the first of three checks."""
+    again and the gateway refuses them, so this is the first of three checks. The request only
+    carries confirmed tracks, so `people_fn` also vetoes the image for a pedestrian that is merely
+    a candidate (unconfirmed track or any raw box >= MIN_THRESHOLD); if it fails, no image."""
 
-    def __init__(self, inner: DecisionClient, jpeg_fn: Callable[[], bytes | None]) -> None:
-        self.inner, self.mode, self.jpeg_fn = inner, inner.mode, jpeg_fn
+    def __init__(self, inner: DecisionClient, jpeg_fn: Callable[[], bytes | None],
+                 people_fn: Callable[[], bool] | None = None) -> None:
+        self.inner, self.mode, self.jpeg_fn, self.people_fn = inner, inner.mode, jpeg_fn, people_fn
+
+    def _people_in_view(self) -> bool:
+        if self.people_fn is None:
+            return False
+        try:
+            return bool(self.people_fn())
+        except Exception:   # noqa: BLE001 - unknown means "maybe": send no image
+            log.exception("routeguard: pedestrian check failed")
+            return True
 
     def submit(self, request: DecisionRequest, now_monotonic: float) -> None:
-        if request.event_type == EventType.JUNCTION.value and not _has_pedestrian(request):
+        if (request.event_type == EventType.JUNCTION.value and not _has_pedestrian(request)
+                and not self._people_in_view()):
             try:
                 jpeg = self.jpeg_fn()
             except Exception:   # noqa: BLE001 - no image is still a valid request
@@ -213,7 +226,9 @@ class RouteGuard:
             if self.mission.state != S.IDLE:
                 self.mission.stop("new mission", self.clock())
             self._new_tracker()
-            self.inspector = Inspector(self.base_dir, jpeg_source=self.jpeg_source)
+            if self.inspector is not None:
+                self.inspector.close()
+            self.inspector = Inspector(self.base_dir, jpeg_source=self.jpeg_source, background=True)
             m = self.mission
             m.cfg = MissionConfig(route_speed=float(cfg.rg_route_speed))
             m.inspector = self.inspector
@@ -338,6 +353,9 @@ class RouteGuard:
     def events(self, session: str, limit: int = 500) -> list[dict]:
         """A session's events.jsonl, newest last. Request images are replaced by their count."""
         path = self.session_dir(session) / "events.jsonl"
+        ins = self.inspector
+        if ins is not None and ins.session_id == session:
+            ins.flush(1.0)                  # the live session: include what the writer still holds
         if not path.exists():
             return []
         out = []
@@ -362,8 +380,15 @@ class RouteGuard:
                              "ROUTEGUARD_DEVICE_TOKEN)")
         client: DecisionClient = GatewayClient(mode, cfg.rg_gateway_url, deadline_s=self.mission.cfg.cloud_deadline_s)
         if mode == DecisionMode.B.value and self.jpeg_source is not None:
-            client = JunctionImageClient(client, self.jpeg_source)
+            client = JunctionImageClient(client, self.jpeg_source, self._pedestrian_candidate)
         return client
+
+    def _pedestrian_candidate(self) -> bool:
+        """Any pedestrian the detector may be seeing now, confirmed or not (privacy, section 14)."""
+        with self.lock:
+            _, _, dets = self.source.latest()
+            return (any(d.label == "pedestrian" for d in dets)
+                    or any(t["label"] == "pedestrian" for t in self.tracker.all_tracks(self.clock())))
 
     def _new_tracker(self) -> None:
         version, thresholds = load_thresholds(self.thresholds_path)

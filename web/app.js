@@ -1363,3 +1363,54 @@ const Power = (() => {
   MapView.restore();
   requestAnimationFrame(frame);
 })();
+
+/* ============================================================= teleop dataset recorder */
+// Drive by hand while the car records both cameras, ultrasonic, grayscale, GPS and the executed
+// command for VLA training (picar_os/teleop_recorder.py, training/vla/README.md).
+const Rec = {
+  on: false,
+  async refresh() {
+    try { this.render(await api("/api/teleop/status")); } catch (_) { /* offline: poll() reports it */ }
+  },
+  render(st) {
+    this.on = !!st.recording;
+    $("#btn-rec").classList.toggle("rec-on", this.on);
+    $("#rec-bar").hidden = !this.on;
+    if (this.on) {
+      $("#rec-info").textContent = `REC ${Math.round(st.seconds)} s · ${st.steps} steps` +
+        (st.rear_camera ? ` · rear ${st.rear_frames}` : "") + (st.error ? " · ⚠ " + st.error : "");
+      $("#rec-info").title = st.task;
+    }
+  },
+  async start() {
+    const task = (prompt("Task for this episode (keep the wording identical across episodes):",
+                         ls.get("rec.task", "drive to the red box")) || "").trim();
+    if (!task) return;
+    ls.set("rec.task", task);
+    const st = await post("/api/teleop/start", { task, operator: ls.get("rec.operator", ""), scene: ls.get("rec.scene", "") });
+    this.render(st);
+    toast("Recording: " + task + " - drive smoothly");
+  },
+  async stop(result) {
+    if (result === "discard" && !confirm("Delete this episode?")) return;
+    const r = await post("/api/teleop/stop", { result });
+    this.render(r);
+    toast(result === "discard" ? "Episode discarded" : `Saved as ${result}: ${r.steps} steps`);
+    if (result !== "discard") {
+      const eps = await api("/api/teleop/episodes");
+      const n = eps.success_per_task[ls.get("rec.task", "")] || 0;
+      if (result === "success") toast(`Saved · ${n} successful episode${n === 1 ? "" : "s"} for this task (aim for ~50)`);
+    }
+  },
+};
+$("#btn-rec").onclick = guard(() => (Rec.on ? Rec.stop("success") : Rec.start()));
+$("#rec-ok").onclick = guard(() => Rec.stop("success"));
+$("#rec-fail").onclick = guard(() => Rec.stop("failure"));
+$("#rec-discard").onclick = guard(() => Rec.stop("discard"));
+$("#rec-erase").onclick = guard(async () => {
+  const r = await post("/api/teleop/erase", { seconds: 5 });
+  Rec.render(r);
+  toast(`Erased ${r.erased} steps`);
+});
+setInterval(() => { if (state.view === "drive" || Rec.on) Rec.refresh(); }, 1000);
+Rec.refresh();

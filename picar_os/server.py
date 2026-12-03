@@ -36,6 +36,7 @@ from .hardware import Hardware
 from .perception import Perception
 from .routeguard.cloud_client import TOKEN_SECRET as RG_TOKEN_SECRET
 from .routeguard.mode import DEFAULT_LINE_REF, CameraDetections, RouteGuard
+from .teleop_recorder import TeleopRecorder, list_episodes
 from .settings import DATA_DIR, SettingsStore
 from .speech import Listener, Speech
 from .scout import Scout
@@ -440,6 +441,45 @@ def create_app(brain: Brain, pin: str | None = None, hub: AgentHub | None = None
                     return jsonify(error="Release the emergency stop first"), 409
                 vla.start(b.get("instruction", ""), b.get("minutes"))
         return jsonify(vla.status())
+
+    # ------------------------------------------------------------- teleop dataset recorder (training/vla/README.md)
+    teleop = TeleopRecorder(brain, cam, rear)
+    app.teleop = teleop                        # main() ends a running episode on shutdown
+
+    @app.get("/api/teleop/status")
+    def teleop_status():
+        return jsonify(teleop.status())
+
+    @app.post("/api/teleop/start")
+    def teleop_start():
+        b = body()
+        if brain.mode.name != "manual":
+            brain.set_mode("manual")           # recording is for hand driving; autopilots stay off
+        teleop.start(str(b.get("task", "")), str(b.get("operator", "")), str(b.get("scene", "")),
+                     str(b.get("lighting", "")), str(b.get("notes", "")),
+                     rate_hz=float(b.get("rate_hz", 10)), image_width=int(b.get("image_width", 320)))
+        return jsonify(teleop.status())
+
+    @app.post("/api/teleop/stop")
+    def teleop_stop():
+        b = body()
+        ep = teleop.stop(str(b.get("result", "success")), str(b.get("notes", "")))
+        return jsonify(saved=ep.episode_id if ep and ep.result != "discard" else None,
+                       steps=ep.steps if ep else 0, result=ep.result if ep else None, **teleop.status())
+
+    @app.post("/api/teleop/erase")
+    def teleop_erase():
+        n = teleop.erase_last(float(body().get("seconds", 5)))
+        return jsonify(erased=n, **teleop.status())
+
+    @app.get("/api/teleop/episodes")
+    def teleop_episodes():
+        eps = list_episodes(teleop.base_dir)
+        tasks: dict[str, int] = {}
+        for e in eps:
+            if e.get("result") == "success":
+                tasks[e.get("task", "?")] = tasks.get(e.get("task", "?"), 0) + 1
+        return jsonify(episodes=eps[:50], success_per_task=tasks)
 
     # ------------------------------------------------------------- RouteGuard mission (docs/ROUTEGUARD.md)
     def need_rg() -> RouteGuard:
@@ -864,6 +904,8 @@ def main(argv: list[str] | None = None) -> None:
         watchdog.daemon = True
         watchdog.start()
         vla.stop("shutting down")
+        if app.teleop.recording:
+            app.teleop.stop("failure", "PiCar OS shut down during the episode")
         for part in (listener, hub, brain, power, perception, gps, speech, cam, rear):
             if part is None:
                 continue

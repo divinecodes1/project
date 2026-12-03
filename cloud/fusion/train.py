@@ -13,6 +13,10 @@ max probability >= tau is unsafe (contract.is_unsafe); below tau the endpoint an
 The final model is trained on all events for the median best epoch from CV. Every number in
 meta.json comes from this run; nothing is filled in by hand.
 
+Sessions in the frozen event test split (data/routeguard/event_split.json, written once by
+`python -m evaluation.replay freeze-split`) are never read: test events must not tune the model
+(section 10). meta.json records the split file and how many events were held out.
+
   python cloud/fusion/train.py --events data/routeguard --out models/fusion
   python cloud/fusion/train.py --events data/routeguard --out models/fusion --width-grid 32,64,128 --lr-grid 5e-4,1e-3,2e-3
 """
@@ -36,14 +40,26 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from score import ABSTAIN_ACTION, build_mlp  # noqa: E402
-from picar_os.routeguard.contract import ACTIONS, FEATURE_NAMES, fusion_features, is_unsafe  # noqa: E402
+from picar_os.routeguard.contract import (ACTIONS, DATA_DIR, FEATURE_NAMES, fusion_features,  # noqa: E402
+                                          is_unsafe)
 
 DROPOUT = 0.2
+SPLIT_FILE = Path(__file__).resolve().parents[2] / DATA_DIR / "event_split.json"
+
+
+def held_out_sessions(split: str | Path | None) -> set[str]:
+    """Session ids of the frozen event test split; empty if there is no split file yet."""
+    if split is None or not Path(split).exists():
+        return set()
+    return set(json.loads(Path(split).read_text(encoding="utf-8")).get("test", []))
 
 
 # ---------------------------------------------------------------- data
-def load_events(paths: list[str | Path]) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
-    """X (n, 46), y (n,) action indices, groups (n,) session ids, source files."""
+def load_events(paths: list[str | Path], exclude: set[str] | None = None,
+                held_out: list[int] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """X (n, 46), y (n,) action indices, groups (n,) session ids, source files. Labeled events of
+    sessions in `exclude` (the test split) are skipped and counted in held_out[0]."""
+    exclude = exclude or set()
     files: list[Path] = []
     for p in map(Path, paths):
         files += sorted(p.rglob("events.jsonl")) if p.is_dir() else [p]
@@ -55,9 +71,14 @@ def load_events(paths: list[str | Path]) -> tuple[np.ndarray, np.ndarray, np.nda
             rec = json.loads(line)
             if not rec.get("request") or rec.get("safe_action") not in ACTIONS:
                 continue                                   # not a labeled decision event
+            sid = rec.get("session_id") or f.parent.name
+            if sid in exclude:
+                if held_out is not None:
+                    held_out[0] += 1
+                continue
             X.append(fusion_features(rec["request"]))
             y.append(ACTIONS.index(rec["safe_action"]))
-            g.append(rec.get("session_id") or f.parent.name)
+            g.append(sid)
     return (np.asarray(X, dtype=np.float32).reshape(-1, len(FEATURE_NAMES)), np.asarray(y, dtype=np.int64),
             np.asarray(g), [str(f) for f in files])
 
@@ -172,8 +193,9 @@ def cross_validate(X: np.ndarray, y: np.ndarray, groups: np.ndarray, widths: lis
 # ---------------------------------------------------------------- main
 def train(events: list[str], out: str | Path, width_grid: list[int] | None = None, lr_grid: list[float] | None = None,
           epochs: int = 200, batch: int = 64, patience: int = 20, folds: int = 5, seed: int = 0,
-          min_events: int = 20) -> dict:
-    X, y, groups, files = load_events(events)
+          min_events: int = 20, split: str | Path | None = SPLIT_FILE) -> dict:
+    held_out = [0]
+    X, y, groups, files = load_events(events, held_out_sessions(split), held_out)
     if len(y) < min_events:
         raise SystemExit(f"only {len(y)} labeled decision events (need >= {min_events}); label more events first")
     grid = [cross_validate(X, y, groups, [w, max(w // 2, 1)], lr, epochs, batch, patience, folds, seed)
@@ -198,6 +220,8 @@ def train(events: list[str], out: str | Path, width_grid: list[int] | None = Non
         "trained_on": {"n_events": int(len(y)), "n_sessions": len(set(groups.tolist())),
                        "label_counts": {ACTIONS[i]: int(c) for i, c in enumerate(np.bincount(y, minlength=len(ACTIONS))) if c},
                        "files": files},
+        "test_split": {"file": str(split) if split is not None and Path(split).exists() else None,
+                       "held_out_events": held_out[0]},
         "cv": chosen, "grid": [{k: r[k] for k in ("widths", "lr", "tau", "abstention_rate", "oof_with_abstention")}
                                for r in grid],
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "torch": torch.__version__,
@@ -218,9 +242,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--min-events", type=int, default=20)
+    ap.add_argument("--split", default=str(SPLIT_FILE), help="frozen event split; its test sessions are never read")
     a = ap.parse_args(argv)
     meta = train(a.events, a.out, [int(w) for w in a.width_grid.split(",")], [float(v) for v in a.lr_grid.split(",")],
-                 a.epochs, a.batch, a.patience, a.folds, a.seed, a.min_events)
+                 a.epochs, a.batch, a.patience, a.folds, a.seed, a.min_events, a.split)
     cv = meta["cv"]
     print(f"{meta['model_version']}: {meta['trained_on']['n_events']} events / {meta['trained_on']['n_sessions']} sessions, "
           f"tau={meta['tau']:.3f}, OOF macro F1 {cv['oof_with_abstention']['macro_f1']:.3f} "

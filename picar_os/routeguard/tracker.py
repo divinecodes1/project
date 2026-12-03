@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -39,20 +40,25 @@ def rescale(cfg: TrackerConfig, fps: float) -> TrackerConfig:
 
 def load_thresholds(path: str | Path) -> tuple[str, dict[str, float]]:
     """(detector_version, {class: threshold}) from a THRESHOLDS_JSON file. Missing or broken file
-    -> ("unknown", defaults). Values are floored at MIN_THRESHOLD whatever the file says."""
+    -> ("unknown", defaults). Values are floored at MIN_THRESHOLD whatever the file says. A value
+    that is not finite or >= 1 would silently switch a class off (no score reaches it), so it makes
+    the whole file "broken": version "unknown" fails the SELF_CHECK calibration check."""
     out = {c: DEFAULT_THRESHOLD for c in CLASSES}
     try:
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         version = str(d.get("detector_version", "unknown"))
         for c, v in dict(d.get("thresholds", {})).items():
             if c in out:
-                out[c] = max(MIN_THRESHOLD, float(v))
+                v = float(v)
+                if not math.isfinite(v) or v >= 1.0:
+                    raise ValueError(f"threshold {v} for {c} would disable the class")
+                out[c] = max(MIN_THRESHOLD, v)
         return version, out
     except FileNotFoundError:
         log.warning("no thresholds file at %s - using defaults (%.2f)", path, DEFAULT_THRESHOLD)
     except (OSError, ValueError, TypeError, AttributeError) as e:
         log.warning("bad thresholds file %s (%s) - using defaults", path, e)
-    return "unknown", out
+    return "unknown", {c: DEFAULT_THRESHOLD for c in CLASSES}   # never a half-read file
 
 
 @dataclass

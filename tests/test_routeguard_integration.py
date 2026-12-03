@@ -314,6 +314,7 @@ def test_inspector_session_log_and_events_api(env):
     run(env, 1.0, dets=[det("pedestrian")])
     sid = env.rg.status()["session"]
     folder = env.tmp / "rg" / sid
+    assert env.rg.inspector.background and env.rg.inspector.flush()   # the car's log writes off the loop
     assert (folder / "events.jsonl").exists() and (folder / "frames.jsonl").exists()
     frame = json.loads((folder / "frames.jsonl").read_text().splitlines()[-1])
     assert frame["session_id"] == sid and frame["detections"][0]["label"] == "pedestrian"

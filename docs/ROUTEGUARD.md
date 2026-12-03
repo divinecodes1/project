@@ -275,13 +275,15 @@ Filled with the simplest option consistent with the proposal; the team should co
 | YIELD timeout | Same 20 s as BLOCKED, then REQUEST_HELP | `mission.py` |
 | Sonar invalid | 0.5 s while following → FAULT; stopped meanwhile | `mission.py` |
 | "Ambiguous" event | Sonar < 30 cm with no confirmed in-route hazard track | `mission.py`, `rules.py` |
-| Re-asking | At most 3 re-checks per stop, then REQUEST_HELP | `mission.py` |
+| Re-asking | At most 3 re-checks per stop, then REQUEST_HELP. The budget resets only once the car moves on with a clear sonar, so a mode that keeps answering FOLLOW_ROUTE with something < 30 cm ahead ends in REQUEST_HELP instead of looping | `mission.py` |
 | Route lost | Decision event in all modes; REACQUIRE creeps at half route speed (LineFollowMode's reverse search) for ≤ 2 s | `mission.py`, `mode.py` |
 | CornerWatch veto | A moving action after a scan that saw a hazard becomes WAIT_AND_RECHECK; both are logged | `mission.py` |
 | Detector health | No IMX500 result for 1.0 s = detector failure | `mode.py` |
-| "Calibration" self-check | Floor-sensor reference differs from SunFounder's default **and** `thresholds.json` is present | `mode.py` |
+| "Calibration" self-check | Floor-sensor reference differs from SunFounder's default **and** `thresholds.json` is present and valid (a value that is not finite or ≥ 1 would switch a class off, so the file counts as missing) | `mode.py`, `tracker.py` |
 | Network self-check | One `GET /healthz` (5 s timeout) at mission start, plus URL and token present | `mode.py` |
-| Mode B images | One centre-view JPEG after the junction scan, junction events only | `mode.py` |
+| Mode B images | One centre-view JPEG after the junction scan, junction events only; none if any pedestrian is a confirmed track, an unconfirmed track or a raw box ≥ 0.25 in the newest frame | `mode.py` |
+| Rejected cloud reply reason | Transport failures are logged as `error:<reason>` (e.g. `error:timeout`), not `malformed`, so the evaluation counts timeouts correctly | `mission.py` |
+| Inspector on the car | Events, images and frames are written by a background thread; the control loop only enqueues (a full queue drops and counts the entry) | `inspector.py`, `mode.py` |
 | Station A | Not checked at SELF_CHECK (§4 calls it a start-position check); could become a self-check key | — |
 | Tilt | The mission leaves camera tilt at the operator's setting; set it once for the route | — |
 
@@ -289,7 +291,8 @@ Filled with the simplest option consistent with the proposal; the team should co
 
 ```
 python -m pytest tests/test_routeguard_runtime.py tests/test_routeguard_cloud.py \
-       tests/test_routeguard_integration.py tests/test_training_tools.py -q
+       tests/test_routeguard_integration.py tests/test_routeguard_review.py \
+       tests/test_training_tools.py tests/test_evaluation.py -q
 ```
 
 All synthetic, no hardware or network. `tests/test_routeguard_integration.py` drives the adapter

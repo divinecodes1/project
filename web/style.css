@@ -590,3 +590,20 @@ ol.plist li.current::before { background: var(--accent); color: var(--accent-ink
 .rg-decision .rg-val.ok { color: var(--ok); }
 .rg-decision .rg-val.bad { color: #fda4af; }
 .rg-meta a { color: var(--accent); }
+
+/* ---------- teleop dataset recorder */
+.fab.rec-on { color: #fff; background: var(--danger); border-color: var(--danger); animation: blink 1.6s infinite; }
+.rec-bar {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 3;
+  display: flex; align-items: center; gap: 6px; max-width: calc(100% - 20px); flex-wrap: wrap; justify-content: center;
+  padding: 6px 8px; border-radius: 12px; background: rgba(7, 9, 12, .72); border: 1px solid rgba(244, 63, 94, .5);
+  backdrop-filter: blur(8px); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.rec-bar[hidden] { display: none; }
+.rec-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 8px var(--danger); animation: blink 1.2s infinite; }
+.rec-bar button {
+  font: inherit; font-weight: 600; padding: 5px 9px; border-radius: 8px; cursor: pointer;
+  color: var(--text); background: rgba(255, 255, 255, .06); border: 1px solid var(--line-2);
+}
+.rec-bar button.ok { color: var(--ok); border-color: currentColor; }
+.rec-bar button.bad { color: var(--danger); border-color: currentColor; }

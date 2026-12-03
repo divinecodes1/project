@@ -367,7 +367,7 @@ def test_wait_for_ai_timeout():
     (lambda c, s: c.reply("FOLLOW_ROUTE", mission_epoch=0), "wrong_epoch"),
     (lambda c, s: c.reply("FOLLOW_ROUTE", request_id="other"), "wrong_request_id"),
     (lambda c, s: c.reply("SPEED_UP"), "disallowed_action"),
-    (lambda c, s: c.queue.append(({"error": "http_503"}, s + 0.2)), "malformed"),
+    (lambda c, s: c.queue.append(({"error": "http_503"}, s + 0.2)), "error:http_503"),   # transport error keeps its reason
     (lambda c, s: c.reply("FOLLOW_ROUTE", confidence=1.5), "malformed"),
 ])
 def test_rejected_responses_request_help(make, reason):

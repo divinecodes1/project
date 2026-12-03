@@ -181,3 +181,25 @@ def test_converter_qa_and_vectors(rig, tmp_path):
     assert len(rows) == 12 and steps[3]["front"] is None and rows[3][1] == rows[2][1]  # stale step reuses the last image
     assert conv.action_vector(steps[0]) == [0.3, -0.5, 0.0, -10.0 / 65.0]
     assert len(conv.state_vector(steps[0])) == len(conv.STATE_NAMES)
+
+
+def test_gps_heading_and_ai_detections(rig):
+    import time as _t
+    from types import SimpleNamespace
+    rec, brain, front, rear, clock = rig
+    fix = SimpleNamespace(lat=48.8299123456, lon=12.9581234567, accuracy=3.5, speed=0.4, course=91.0, source="serial")
+    brain.gps = SimpleNamespace(current=lambda: fix, heading=lambda: (91.04, "gps course"))
+    front.ai_model, front.ai_t = "model.rpk", _t.monotonic()
+    front.ai_detections = [("person", 0.8123, (0.1, 0.2, 0.3, 0.9))]
+    rec.start("drive to the bench"); brain.drive(20, 0); front.new_frame()
+    rec.record_step()
+    s = steps(rec)[0]
+    assert s["gps"] == {"lat": 48.8299123, "lon": 12.9581235, "accuracy_m": 3.5, "speed_mps": 0.4,
+                        "course_deg": 91.0, "source": "serial"}
+    assert s["heading_deg"] == 91.0 and s["heading_src"] == "gps course"
+    assert s["detections"] == [["person", 0.812, [0.1, 0.2, 0.3, 0.9]]]
+    front.ai_t = _t.monotonic() - 2               # stale AI result -> recorded as no objects, not old ones
+    brain.gps = SimpleNamespace(current=lambda: None, heading=lambda: (None, "none"))
+    clock.t += 0.1; rec.record_step()
+    s = steps(rec)[1]
+    assert s["detections"] == [] and s["gps"] is None and s["heading_deg"] is None

@@ -42,8 +42,8 @@ sys.path.insert(0, str(ROOT))
 
 from picar_os.battery import BatteryMonitor          # noqa: E402
 from picar_os.brain import Brain                     # noqa: E402
-from picar_os.camera import FRONT_SENSOR, REAR_SENSOR, Camera  # noqa: E402
-from picar_os.gps import Mission                     # noqa: E402
+from picar_os.camera import AI_MODEL, FRONT_SENSOR, REAR_SENSOR, Camera  # noqa: E402
+from picar_os.gps import GpsService, Mission         # noqa: E402
 from picar_os.hardware import Hardware               # noqa: E402
 from picar_os.settings import DATA_DIR, SettingsStore  # noqa: E402
 from picar_os.teleop_recorder import TELEOP_DIR, TeleopRecorder  # noqa: E402
@@ -70,7 +70,9 @@ class Car:
         if self.hw.simulated and not simulate:
             raise SystemExit("PiCar-X hardware did not start (see the log above) - refusing to record "
                              "simulated sensors as real data. Use --simulate only for a dry run.")
-        self.cam = Camera(hflip=s.cam_hflip, vflip=s.cam_vflip, simulate=simulate, sensor=FRONT_SENSOR, name="front")
+        self.cam = Camera(hflip=s.cam_hflip, vflip=s.cam_vflip, simulate=simulate, sensor=FRONT_SENSOR, name="front",
+                          ai_model=AI_MODEL if s.ai_camera_detection and Path(AI_MODEL).exists() else None)
+        self.gps = GpsService(self.store, simulate=simulate)   # USB/UART GPS (e.g. Air530) if plugged in
         self.rear = None
         if rear and s.rear_camera:
             self.rear = Camera(fps=15, hflip=s.rear_hflip, vflip=s.rear_vflip, simulate=simulate,
@@ -78,12 +80,13 @@ class Car:
                                wb_fn=lambda: None if s.rear_auto_wb else (s.rear_red_gain, s.rear_blue_gain))
         self.power = BatteryMonitor(self.hw, self.store, history_path=DATA_DIR / (
             "battery_history_sim.json" if self.hw.simulated else "battery_history.json"))
-        self.brain = Brain(self.hw, self.cam, self.store, perception=None, mission=Mission(), power=self.power)
+        self.brain = Brain(self.hw, self.cam, self.store, perception=None, gps=self.gps, mission=Mission(),
+                           power=self.power)
         self.power.speed_fn = lambda: self.brain.telemetry.get("speed", 0)
         self.power.on_event = self.brain.battery_event
 
     def start(self) -> None:
-        for part in (self.hw, self.cam, self.rear, self.power, self.brain):
+        for part in (self.hw, self.cam, self.rear, self.gps, self.power, self.brain):
             if part is not None:
                 part.start()
         self.brain.set_mode("manual")
@@ -98,7 +101,7 @@ class Car:
             self.brain.manual_drive(0, 0)
         except Exception:  # noqa: BLE001
             pass
-        for part in (self.brain, self.power, self.cam, self.rear):
+        for part in (self.brain, self.power, self.gps, self.cam, self.rear):
             if part is None:
                 continue
             try:
@@ -223,7 +226,9 @@ def draw(scr, car: Car, rec: TeleopRecorder, c: Controls, msg: str) -> None:
         f"ultrasonic {t.get('distance')} cm   closing {t.get('closing_speed')} cm/s   ok {t.get('sonar_ok')}",
         f"grayscale  {t.get('grayscale')}   line {t.get('line')}   edge {t.get('cliff')}   battery {t.get('battery_soc')} %",
         f"safety     {iv.get('layer') + ': ' + iv.get('reason') if isinstance(iv, dict) else '-'}",
-        f"cameras    front {'ok' if car.cam.available else 'MISSING'}   rear {'ok' if car.rear and car.rear.available else 'off'}",
+        f"cameras    front {'ok' if car.cam.available else 'MISSING'}   rear {'ok' if car.rear and car.rear.available else 'off'}"
+        f"   objects {len(car.cam.ai_detections) if car.cam.ai_model else 'off'}",
+        f"gps        {gps_line(car)}",
         "",
         (f"REC  {st['task']}   {st['seconds']:.0f} s   {st['steps']} steps   front {st['front_frames']}   "
          f"rear {st['rear_frames']}   idle skipped {st['skipped_idle']}") if st["recording"] else "not recording",
@@ -241,6 +246,16 @@ def draw(scr, car: Car, rec: TeleopRecorder, c: Controls, msg: str) -> None:
         except Exception:  # noqa: BLE001 - tiny terminal
             pass
     scr.refresh()
+
+
+def gps_line(car: Car) -> str:
+    f = car.gps.current()
+    heading, src = car.gps.heading()
+    h = f"   heading {heading:.0f} deg ({src})" if heading is not None else ""
+    if f is None:
+        return f"no fix ({car.gps.serial_status}){h}"
+    acc = f" +-{f.accuracy:.0f} m" if f.accuracy else ""
+    return f"{f.lat:.6f}, {f.lon:.6f}{acc} via {f.source}{h}"
 
 
 def curses_cols(scr) -> int:

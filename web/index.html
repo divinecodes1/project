@@ -28,6 +28,7 @@
     <symbol id="i-face" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="11" r="3"/><path d="M7.5 18a5 5 0 0 1 9 0"/></symbol>
     <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
     <symbol id="i-nav" viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8z"/></symbol>
+    <symbol id="i-rec" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4" fill="currentColor"/></symbol>
     <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></symbol>
     <symbol id="i-horn" viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
     <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></symbol>
@@ -90,9 +91,17 @@
           <div class="readout"><b id="hud-dist">—</b><small>CM AHEAD</small></div>
         </div>
         <canvas id="mini-scene" class="mini-scene" width="240" height="240"></canvas>
+        <div class="rec-bar" id="rec-bar" hidden>
+          <span class="rec-dot"></span><span id="rec-info">REC</span>
+          <button id="rec-erase" title="Delete the last 5 seconds">&minus;5 s</button>
+          <button id="rec-ok" class="ok" title="Task reached: keep for training">Save</button>
+          <button id="rec-fail" title="Clean driving but task not reached">Fail</button>
+          <button id="rec-discard" class="bad" title="Delete this episode">Discard</button>
+        </div>
         <div class="hud hud-actions">
           <button class="fab" id="btn-rear" title="Rear camera" hidden><svg><use href="#i-rear"/></svg></button>
           <button class="fab" id="btn-ar" title="AR overlay"><svg><use href="#i-layers"/></svg></button>
+          <button class="fab fab-rec" id="btn-rec" title="Record training data (cameras + sensors)"><svg><use href="#i-rec"/></svg></button>
           <button class="fab" id="btn-photo" title="Photo"><svg><use href="#i-camera"/></svg></button>
           <button class="fab" id="btn-horn" title="Horn"><svg><use href="#i-horn"/></svg></button>
           <button class="fab" id="btn-center" title="Centre camera"><svg><use href="#i-crosshair"/></svg></button>

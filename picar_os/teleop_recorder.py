@@ -59,6 +59,12 @@ class Step:
     line: list[int]                   # [left, centre, right], 1 = on the line
     cliff: bool
     battery_soc: float | None
+    battery_v: float | None
+    gps: dict | None                  # {lat, lon, accuracy_m, speed_mps, course_deg, source}, None = no fresh fix
+    heading_deg: float | None         # car heading (compass or GPS course), None = unknown
+    heading_src: str | None
+    detections: list | None           # IMX500 on-sensor objects [[label, score, [x0,y0,x1,y1]], ...], None = no AI model
+    loop_hz: float | None             # safety loop rate, to spot an overloaded Pi
     # action (executed, after safety layers)
     speed: float                      # % of top speed, negative = reverse
     steer: float                      # degrees, -30 left .. +30 right
@@ -251,6 +257,8 @@ class TeleopRecorder:
             joy_speed = float(getattr(b, "manual_speed", 0.0))
             joy_steer = float(getattr(b, "manual_steer", 0.0))
         speed = float(tel.get("speed") or 0.0)
+        gps, heading, heading_src = self._gps(b)
+        detections = self._detections()
         now = self.clock()
         with self.lock:
             ep, d = self.episode, self.dir
@@ -278,7 +286,9 @@ class TeleopRecorder:
                 ultrasonic_cm=tel.get("distance"), closing_speed=tel.get("closing_speed"),
                 sonar_ok=bool(tel.get("sonar_ok", True)), grayscale=list(tel.get("grayscale") or []),
                 line=list(tel.get("line") or []), cliff=bool(tel.get("cliff", False)),
-                battery_soc=tel.get("battery_soc"),
+                battery_soc=tel.get("battery_soc"), battery_v=tel.get("battery"),
+                gps=gps, heading_deg=heading, heading_src=heading_src, detections=detections,
+                loop_hz=tel.get("loop_hz"),
                 speed=speed, steer=float(tel.get("steer") or 0.0),
                 pan=float(tel.get("pan") or 0.0), tilt=float(tel.get("tilt") or 0.0),
                 joy_speed=round(joy_speed, 1), joy_steer=round(joy_steer, 1), mode=mode,
@@ -290,6 +300,30 @@ class TeleopRecorder:
         if ep.steps % 50 == 0:
             self._write_meta()
         return True
+
+    @staticmethod
+    def _gps(brain) -> tuple[dict | None, float | None, str | None]:
+        g = getattr(brain, "gps", None)
+        if g is None:
+            return None, None, None
+        try:
+            f = g.current()
+            heading, src = g.heading()
+        except Exception:  # noqa: BLE001 - a GPS hiccup must not stop recording
+            return None, None, None
+        fix = None if f is None else {"lat": round(f.lat, 7), "lon": round(f.lon, 7), "accuracy_m": f.accuracy,
+                                      "speed_mps": f.speed, "course_deg": f.course, "source": f.source}
+        return fix, (round(heading, 1) if heading is not None else None), (src if heading is not None else None)
+
+    def _detections(self) -> list | None:
+        """Objects from the IMX500's on-sensor model, if one is loaded and its result is fresh (< 0.5 s)."""
+        cam = self.front_cam
+        if cam is None or not getattr(cam, "ai_model", None):
+            return None
+        if time.monotonic() - float(getattr(cam, "ai_t", 0.0) or 0.0) > 0.5:
+            return []
+        return [[label, round(float(score), 3), [round(v, 4) for v in box]]
+                for label, score, box in list(getattr(cam, "ai_detections", []) or [])]
 
     def _save_frame(self, cam, name: str, n: int, width: int, d: Path) -> tuple[str | None, int | None]:
         """Encode the newest frame if it is new since the last step (stale frames are not repeated)."""

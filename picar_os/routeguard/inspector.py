@@ -5,11 +5,18 @@ mode and model versions; decision events carry the frozen DecisionRequest so all
 be replayed on identical packets. Detector frames go to frames.jsonl for the track-filter
 evaluation. Logging must never stop the car, so every write is wrapped: on error we log and
 carry on. Thread-safe (camera thread writes frames, control loop writes events).
+
+On the car (background=True) log() and log_frame() only enqueue: the JPEG encode and the SD-card
+writes run on a writer thread, because the control loop calls them while holding the brain lock,
+and a slow write would otherwise delay the stop command and any E-STOP queued behind that lock.
+A full queue drops the entry (counted and logged) instead of blocking. Offline tools and tests use
+the synchronous default.
 """
 from __future__ import annotations
 
 import json
 import logging
+import queue
 import threading
 import time
 import uuid
@@ -30,18 +37,88 @@ def new_session_id() -> str:
 
 class Inspector:
     def __init__(self, base_dir: str | Path = DATA_DIR, session_id: str | None = None,
-                 jpeg_source: Callable[[], bytes | None] | None = None) -> None:
+                 jpeg_source: Callable[[], bytes | None] | None = None, background: bool = False,
+                 max_queue: int = 2000) -> None:
         base = Path(base_dir)
         self.session_id = session_id or new_session_id()
         self.dir = (base if base.is_absolute() else PROJECT_ROOT / base) / self.session_id
         self.events_path = self.dir / "events.jsonl"
         self.frames_path = self.dir / "frames.jsonl"
         self.jpeg_source = jpeg_source
+        self.background = background
+        self.dropped = 0
         self._lock = threading.Lock()
         self._n = 0
+        self._q: queue.Queue = queue.Queue(maxsize=max_queue)
+        self._thread: threading.Thread | None = None
 
     def log(self, record: EventRecord) -> EventRecord | None:
-        """Append one event (and its JPEG, if a source is set). Never raises."""
+        """Append one event (and its JPEG, if a source is set). Never raises. In background mode the
+        record is returned at once and the writer fills in session_id and image_path."""
+        if self.background:
+            return record if self._put((self._write_event, record)) else None
+        return self._write_event(record)
+
+    def log_frame(self, frame: int, t_mono: float, detections: list) -> None:
+        """One detector frame in the contract's frames.jsonl format. Never raises."""
+        try:
+            dets = [asdict(d) if is_dataclass(d) else dict(d) for d in detections]
+            line = json.dumps({"session_id": self.session_id, "frame": int(frame),
+                               "t_mono": float(t_mono), "detections": dets})
+        except Exception:   # noqa: BLE001
+            log.exception("inspector: frame not logged")
+            return
+        if self.background:
+            self._put((self._write_frame, line))
+        else:
+            self._write_frame(line)
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait until everything queued so far is on disk (for readers of the live session)."""
+        deadline = time.monotonic() + timeout
+        with self._q.all_tasks_done:
+            while self._q.unfinished_tasks:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._q.all_tasks_done.wait(left)
+        return True
+
+    def close(self) -> None:
+        """Let the writer exit once it has drained the queue (does not wait for it)."""
+        if self._thread is not None:
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                log.warning("inspector: queue full at close; the writer keeps draining")
+
+    # ------------------------------------------------------------ writers
+    def _put(self, item: tuple) -> bool:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="routeguard-inspector", daemon=True)
+            self._thread.start()
+        try:
+            self._q.put_nowait(item)
+            return True
+        except queue.Full:
+            self.dropped += 1
+            log.warning("inspector: queue full, entry dropped (%d so far)", self.dropped)
+            return False
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                fn, arg = item
+                fn(arg)
+            except Exception:   # noqa: BLE001 - one bad entry never kills the writer
+                log.exception("inspector: writer error")
+            finally:
+                self._q.task_done()
+
+    def _write_event(self, record: EventRecord) -> EventRecord | None:
         try:
             with self._lock:
                 self.dir.mkdir(parents=True, exist_ok=True)
@@ -61,12 +138,8 @@ class Inspector:
             log.exception("inspector: event not logged")
             return None
 
-    def log_frame(self, frame: int, t_mono: float, detections: list) -> None:
-        """One detector frame in the contract's frames.jsonl format. Never raises."""
+    def _write_frame(self, line: str) -> None:
         try:
-            dets = [asdict(d) if is_dataclass(d) else dict(d) for d in detections]
-            line = json.dumps({"session_id": self.session_id, "frame": int(frame),
-                               "t_mono": float(t_mono), "detections": dets})
             with self._lock:
                 self.dir.mkdir(parents=True, exist_ok=True)
                 with self.frames_path.open("a", encoding="utf-8") as f:

@@ -10,7 +10,23 @@ Each recording is one **episode** with one task instruction. The episodes become
 
 Recorder: [picar_os/teleop_recorder.py](../../picar_os/teleop_recorder.py) · Converter: [convert_to_lerobot.py](convert_to_lerobot.py)
 
-## Record on the car (keyboard over SSH)
+## Record from the phone app (recommended)
+
+The phone joystick gives smooth, proportional control, which makes better training data.
+
+1. Open the app on the **Drive** tab.
+2. Tap the **record** button (the circle among the camera buttons) and type the task. The app remembers the last task, so consecutive episodes keep identical wording.
+   - Recording switches the car to Manual and turns any autopilot off.
+3. Drive. A red bar on the video shows `REC <seconds> · <steps>` and these buttons:
+   - **−5 s** erases the last five seconds.
+   - **Save** keeps the episode: you reached the task.
+   - **Fail** keeps it as a failure: clean driving, but the task wasn't reached.
+   - **Discard** deletes it.
+4. After **Save**, the app tells you how many successful episodes this task has. Aim for about 50.
+
+HTTP API, if you want to script it: `GET /api/teleop/status`, `POST /api/teleop/start {task, operator, scene, rate_hz}`, `POST /api/teleop/erase {seconds}`, `POST /api/teleop/stop {result}`, `GET /api/teleop/episodes`.
+
+## Record from the keyboard over SSH (alternative)
 
 ```bash
 ssh pi@<pi-ip>
@@ -34,7 +50,7 @@ sudo systemctl start picar-os
 
 The script runs PiCar OS's own safety layers (collision, edge, battery, E-stop). The car stops within 0.6 s if the script or SSH connection dies. The screen shows the executed vs joystick command, the sensor readings, any safety intervention, and the episode counters.
 
-A terminal can't detect when a key is released, so speed and steering **stay where you set them**. Press **Space** to stop. A gamepad or the phone app (coming next) gives smoother, proportional control, and smoother driving makes better training data.
+A terminal can't detect when a key is released, so speed and steering **stay where you set them**. Press **Space** to stop. The phone app's joystick is smoother; use the keyboard only when you have no phone at hand.
 
 Options: `--rate 10` (steps per second; the front camera gives about 10 fps), `--width 320`, `--no-rear`, `--out <dir>`.
 Dry run without a car: `--simulate --autodrive 8` records a scripted drive with synthetic sensors and no camera frames. Use it for testing only.
@@ -46,6 +62,9 @@ Dry run without a car: `--simulate --autodrive 8` records a scripted drive with 
 | `front/NNNNNN.jpg` | IMX500 front camera, 320 px wide, only when a new frame arrived |
 | `rear/NNNNNN.jpg` | OV5647 rear camera (kept streaming while recording) |
 | `ultrasonic_cm`, `closing_speed`, `sonar_ok` | Filtered ultrasonic range, approach speed, sensor health |
+| `gps`, `heading_deg`, `heading_src` | Fix from a USB/UART GPS (e.g. Air530) or the phone: lat/lon, accuracy, speed, course; heading from compass or GPS course. `null` without a fresh fix. |
+| `detections` | Objects from the IMX500's on-chip model (label, score, box); `null` if no model is loaded |
+| `battery_soc`, `battery_v`, `loop_hz` | Battery state and the safety-loop rate (a drop means an overloaded Pi) |
 | `grayscale`, `line`, `cliff` | Three raw grayscale channels, line state, floor-edge flag |
 | `speed`, `steer`, `pan`, `tilt` | **Executed** command after the safety layers. This is the training target. |
 | `joy_speed`, `joy_steer` | Your joystick command, before the safety layers |

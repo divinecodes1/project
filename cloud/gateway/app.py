@@ -31,6 +31,7 @@ from typing import Any, Callable
 import requests
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from picar_os.routeguard.contract import (ACTIONS, API_PATH, CLASSES, DECISION_EVENTS, LINE_STATES,
                                           DecisionMode, DecisionRequest, DecisionResponse, MissionState,
@@ -324,7 +325,9 @@ def create_app(providers: dict[str, Any] | None = None, clock: Callable[[], floa
             return _error(422, "mode_unavailable", req)
         t1 = time.monotonic()
         try:
-            out = provider.decide(req, _env_float("GATEWAY_PROVIDER_TIMEOUT_S", 2.5))
+            # provider calls block (requests); off the event loop so one slow call does not stall
+            # every other request and /healthz behind it
+            out = await run_in_threadpool(provider.decide, req, _env_float("GATEWAY_PROVIDER_TIMEOUT_S", 2.5))
             action, conf = out["action"], float(out["confidence"])
             if action not in ACTIONS or not math.isfinite(conf):
                 raise ProviderError("provider_disallowed_action" if action not in ACTIONS else "provider_malformed")
