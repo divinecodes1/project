@@ -1,0 +1,15 @@
+[Unit]
+Description=PiCar black-box recorder (finds why the car dies: brownout, heat, crash, hang, Wi-Fi)
+After=multi-user.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/Documents/project
+ExecStart=/usr/bin/python3 tools/blackbox.py record --quiet
+Restart=always
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
